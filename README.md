@@ -1,0 +1,178 @@
+# crxfast
+
+A fast decoder for Canon CR3 raw files (the CRX codec, C-RAW and full RAW) that decodes a
+**window of the sensor** instead of the whole frame and returns the Bayer mosaic in sensor
+coordinates. It is a shared library with a plain C API, so it can be used from C, C++ or Python
+(ctypes binding included).
+
+It was written for the r52 focus viewer, which needs a few hundred pixels around the AF point of
+thousands of frames: decoding only the rows up to the bottom of the window, with the samples
+bit-identical to LibRaw's, cuts the decode time of such a window to about half of LibRaw's full
+unpack at one thread, and further with threads.
+
+What it does:
+
+- parses the file with LibRaw's `open_file()` (container, EXIF, Canon makernotes, colour data)
+  and reports sizes, crop, margins, CFA layout, black and white levels, white balance and colour
+  matrices;
+- decodes a sensor window `[x0, x1) x [y0, y1)` or the full sensor. Rows below the window are
+  never read; rows above it are entropy-decoded only. Colour planes can be selected (for
+  example green only);
+- decodes the subband bitstreams and the per-plane inverse wavelet of one frame on several
+  threads if asked to;
+- reads the file with `pread()` (`ReadFile()` on Windows), opened read-only.
+
+Tested on files from the Canon EOS R5 Mark II (single tile, 14 bit). Multi-tile
+images (some other bodies) are rejected with an error rather than decoded untested.
+
+## Build
+
+Needs CMake 3.16 or newer and a C++17 compiler. By default the build downloads the LibRaw 0.22.1
+release from GitHub (checked against its SHA-256) and compiles it statically into the library,
+position independent and with `LIBRAW_NOTHREADS`. No patched LibRaw is needed.
+
+Linux / macOS:
+
+    cmake -B build
+    cmake --build build -j
+
+Windows (Visual Studio 2019 or newer):
+
+    cmake -B build
+    cmake --build build --config Release
+
+The result is `build/libcrxfast.so` (`build/Release/crxfast.dll` with Visual Studio,
+`libcrxfast.dylib` on macOS) and the `crxbench` tool.
+
+Options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `LIBRAW_DIR` | empty | Compile this LibRaw source tree (0.21 or newer) instead of downloading the release |
+| `CRXFAST_LIBRAW_VERSION` | `0.22.1` | LibRaw release tag to download |
+| `CRXFAST_MARCH` | `native` (GCC/Clang), none (MSVC) | `-march` value, or `generic` for a portable build of the compiler's default target; with MSVC an `/arch:` value such as `AVX2` |
+| `CRXFAST_TOOLS` | `ON` | Build `crxbench` |
+| `FETCHCONTENT_BASE_DIR` | inside the build dir | Where the LibRaw download is kept (standard CMake option) |
+
+`crxfast_isa()` reports what the library was compiled for (`znver5`, `znver4`, `x86-64-v4`,
+`x86-64-v3`, `arm64` or `generic`). The hot loop is scalar integer code, so the target only buys a
+few percent (BMI/LZCNT instructions); a `generic` build is fully supported and produces the same
+pixels.
+
+`LIBRAW_NOTHREADS` changes the layout of the LibRaw class, so a LibRaw given with `LIBRAW_DIR` is
+compiled by this build rather than linked as a prebuilt library.
+
+## API
+
+See [include/crxfast.h](include/crxfast.h) for the full description.
+
+```c
+crxfast_handle *crxfast_open(const char *path);          /* NULL on failure */
+int  crxfast_get_info(const crxfast_handle *h, crxfast_info *info);
+int  crxfast_decode_window(crxfast_handle *h, int x0, int y0, int x1, int y1,
+                           int plane_mask, int threads, int guard,
+                           uint16_t *out, int out_stride);
+int  crxfast_decode_full(crxfast_handle *h, int plane_mask, int threads,
+                         uint16_t *out, int out_stride);
+void crxfast_last_rows(const crxfast_handle *h, int *rs, int *re);
+void crxfast_close(crxfast_handle *h);
+const char *crxfast_last_error(void);    /* per thread */
+const char *crxfast_version(void);
+const char *crxfast_isa(void);
+int  crxfast_abi_version(void);          /* CRXFAST_ABI_VERSION */
+int  crxfast_info_size(void);            /* sizeof(crxfast_info) */
+```
+
+- Coordinates are sensor coordinates (`raw_width` x `raw_height`, margins included) and must be
+  even. `cleft`, `ctop`, `cwidth`, `cheight` in `crxfast_info` give the visible image inside the
+  sensor.
+- `plane_mask` bit p selects CRX plane p (0 = R, 1 = G1, 2 = G2, 3 = B for `cfa_layout` 0);
+  pixels of planes that are not selected are left untouched in `out`. Green only is mask 6.
+- `guard` is the number of extra sensor rows decoded above and below the window; pass 0 for the
+  default of 32. The default is what makes a window identical to the same pixels of a full-frame
+  decode; smaller guards are not.
+- `threads` 0 or 1 decodes on the calling thread. For batches of frames, one frame per thread with
+  `threads` = 1 gives the best throughput; `threads` > 1 lowers the latency of a single frame.
+- A handle may be used by one thread at a time; different handles are independent.
+- `crxfast_info.canon_black` holds Canon's per-channel black levels (makernote
+  ChannelBlackLevel) in LibRaw colour-index order R, G, B, G2; `maximum` is the coded range
+  (16383 for 14-bit files, the same as LibRaw's `white_level` before unpack) and `canon_white`
+  Canon's NormalWhiteLevel. LibRaw computes its own black level from the optical-black area
+  during `unpack()`, which crxfast does not run; see the header comment on `black`.
+
+Python:
+
+```python
+import sys; sys.path.insert(0, 'python')
+import crxfast
+lib = crxfast.load()            # CRXFAST_LIB, else build/ or build/Release/
+with crxfast.Frame(lib, 'IMG_0001.CR3') as f:
+    i = f.info
+    bayer = f.window(3936, 2422, 4142, 2628, threads=4)   # numpy uint16 (206, 206)
+```
+
+`load()` checks `crxfast_abi_version()` and `crxfast_info_size()` against the binding.
+
+## Verification
+
+crxfast is only useful if its pixels are exactly LibRaw's, so every change was checked pixel for
+pixel:
+
+- **Windows around the AF point.** `crxbench dump LIST OUTDIR` decodes, for every file of a list,
+  the window around a box plus a 32-pixel margin and the optical-black strip, and writes them in a
+  simple dump format. The same dumps were produced by a reference decoder: LibRaw 0.22 with a small
+  patch that restricts its CRX decoder to a row window and a plane mask (the patch is not part of
+  this repository and is not needed to build or use crxfast).
+  `python tools/compare_crops.py REF_DIR OUT_DIR` compares the two sets.
+  On 765 R5 Mark II frames (ISO 400 to 12800): 307,530,360 pixels compared, **0 differences**,
+  for builds targeting znver5, znver4, x86-64-v3 and generic x86-64, and with 8 threads inside
+  each frame.
+- **Full frame.** `crxbench full FILE [threads] [mask]` decodes the whole sensor and compares it
+  with a stock LibRaw `unpack()` in the same process (all planes, or only the selected ones).
+- **Single window.** `crxbench window FILE x0 y0 x1 y1 [threads]` compares a window with the same
+  pixels of LibRaw's decode; `tools/window_all.py LIST crxbench` runs it over a list and reports
+  timings per ISO.
+
+The packaged build in this repository (LibRaw 0.22.1 fetched by CMake, `-march=native` and
+`generic`) reproduces the reference dumps of a 40-frame subset exactly (19,231,700 pixels, 0
+differences, 1 and 8 threads per frame) and matches stock LibRaw's full-frame unpack.
+
+## Performance
+
+Measured on an AMD Zen 5 desktop, R5 Mark II files of 8480 x 5650 sensor pixels, a window around
+the AF point with a 32-pixel margin, files in the page cache. "Decode" excludes
+`crxfast_open()` (about 6 ms, mostly LibRaw's container parsing).
+
+| Case | crxfast | LibRaw 0.22 (patched row window) |
+|---|---|---|
+| Window decode, 1 thread, mean of 765 frames | 71 ms | 130 ms |
+| Window, 40 frames, 1 frame at a time, throughput | 76-79 ms/frame | 134-135 ms/frame |
+| Window, 40 frames, 8 frames in parallel | 13.8 ms/frame | 24 ms/frame |
+| Window, 765 frames, 16 frames in parallel | 13.5-14.5 ms/frame | 20-22 ms/frame |
+| Full sensor, 1 thread | 193 ms | 332 ms (stock `unpack()`) |
+| Full sensor, 8-16 threads in one frame | 55-70 ms | - |
+
+Threads inside one frame (window decode, mean of 40 frames): 1 thread 83.5 ms, 2 threads 53.8 ms,
+4 threads 34.4 ms, 8 threads 29.5 ms, 16 threads 25.2 ms. Decoding only the two green planes
+(mask 6) takes 37 ms on one thread and 15 ms on eight.
+
+The cost of a window depends mostly on how far down the sensor its bottom edge is, because all rows
+above it must be entropy-decoded; its width hardly matters.
+
+By target (40 frames, 1 thread, decode only): znver5 69.1 ms, znver4 68.8 ms, x86-64-v3 73.5 ms,
+generic 71.8 ms.
+
+## Limitations
+
+- Only single-tile, four-plane CRX images (encType 0 or 1) are decoded; other layouts return an
+  error.
+- On Windows, paths go through the ANSI code page (`CreateFileA` and LibRaw's narrow
+  `open_file()`), so paths with characters outside it cannot be opened.
+- The Windows (MSVC) build is written for but has not been compiled or tested yet.
+
+## Licence
+
+GNU Lesser General Public License version 2.1 only (`LGPL-2.1-only`), see [LICENSE](LICENSE).
+The decoder is derived from LibRaw's `src/decoders/crx.cpp` (Copyright 2018-2019 Alexey
+Danilchenko, Copyright 2019 Alex Tutubalin, LibRaw LLC); LibRaw is linked statically. Details and
+credits are in [NOTICE.md](NOTICE.md).

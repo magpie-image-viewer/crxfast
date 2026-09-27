@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: LGPL-2.1-only
+#
+# crxfast: shared library libcrxfast (crxfast.dll on Windows) and the crxbench tool.
+#
+#   cmake -B build                       # fetches LibRaw 0.22.1 and builds it statically
+#   cmake --build build -j               # Linux / macOS
+#   cmake --build build --config Release # Visual Studio generators
+#
+# Options:
+#   LIBRAW_DIR      an existing LibRaw source tree (0.21 or newer, with CR3 support) to compile in
+#                   instead of downloading the release tarball
+#   CRXFAST_MARCH   GCC/Clang -march value; default "native" where the compiler accepts it, so the
+#                   library is tuned for the machine that builds it. "generic" (or an empty value)
+#                   gives a portable build for the compiler's default target; znver5, znver4,
+#                   x86-64-v3 and so on select a specific CPU. With MSVC the value is passed as
+#                   /arch: (AVX2, AVX512), and nothing is passed by default.
+#   CRXFAST_TOOLS   build crxbench (default ON)
+cmake_minimum_required(VERSION 3.16)
+project(crxfast VERSION 0.1.0 LANGUAGES C CXX)
+
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+
+option(CRXFAST_TOOLS "Build the crxbench verification and benchmark tool" ON)
+set(LIBRAW_DIR "" CACHE PATH "LibRaw source tree to use instead of downloading a release")
+set(CRXFAST_LIBRAW_VERSION "0.22.1" CACHE STRING "LibRaw release fetched when LIBRAW_DIR is not set")
+set(CRXFAST_LIBRAW_SHA256 "e676248284075605aa2697a66eeed7dc258820bd1d4988c724d29edffd726726"
+    CACHE STRING "SHA-256 of the LibRaw release tarball (empty to skip the check)")
+
+# ---------------------------------------------------------------- LibRaw (static, PIC, no threads)
+if(LIBRAW_DIR)
+  get_filename_component(LIBRAW_SRC "${LIBRAW_DIR}" ABSOLUTE)
+else()
+  include(FetchContent)
+  set(_libraw_hash "")
+  if(CRXFAST_LIBRAW_SHA256)
+    set(_libraw_hash URL_HASH SHA256=${CRXFAST_LIBRAW_SHA256})
+  endif()
+  FetchContent_Declare(libraw
+    URL https://github.com/LibRaw/LibRaw/archive/refs/tags/${CRXFAST_LIBRAW_VERSION}.tar.gz
+    ${_libraw_hash}
+    SOURCE_SUBDIR no-cmake-project)   # LibRaw has no CMake build; only the sources are needed
+  FetchContent_MakeAvailable(libraw)
+  set(LIBRAW_SRC "${libraw_SOURCE_DIR}")
+endif()
+if(NOT EXISTS "${LIBRAW_SRC}/libraw/libraw.h")
+  message(FATAL_ERROR "no LibRaw source tree at '${LIBRAW_SRC}' (libraw/libraw.h is missing)")
+endif()
+
+# The object list of LibRaw's Makefile.dist: every source file except the *_ph.cpp fragments,
+# which are #included by other files.
+file(GLOB LIBRAW_SOURCES "${LIBRAW_SRC}/src/*.cpp" "${LIBRAW_SRC}/src/*/*.cpp")
+list(FILTER LIBRAW_SOURCES EXCLUDE REGEX "_ph\\.cpp$")
+add_library(crxfast_libraw STATIC ${LIBRAW_SOURCES})
+target_include_directories(crxfast_libraw PUBLIC "${LIBRAW_SRC}")
+# LIBRAW_NOTHREADS changes the layout of the LibRaw class, so it is PUBLIC: every user of the
+# LibRaw headers (crxfast, crxbench) must see the same value.
+target_compile_definitions(crxfast_libraw PUBLIC LIBRAW_NOTHREADS)
+if(WIN32)
+  target_compile_definitions(crxfast_libraw PUBLIC LIBRAW_NODLL WIN32 _CRT_SECURE_NO_WARNINGS)
+  target_link_libraries(crxfast_libraw PUBLIC ws2_32)
+endif()
+if(MSVC)
+  target_compile_options(crxfast_libraw PRIVATE /O2 /EHsc /W0)
+else()
+  target_compile_options(crxfast_libraw PRIVATE -O2 -w)
+endif()
+if(NOT WIN32)
+  target_link_libraries(crxfast_libraw PUBLIC m)
+endif()
+
+# ---------------------------------------------------------------- target instruction set
+include(CheckCXXCompilerFlag)
+if(NOT DEFINED CRXFAST_MARCH)
+  set(_march_default "")
+  if(NOT MSVC)
+    check_cxx_compiler_flag("-march=native" CRXFAST_HAVE_MARCH_NATIVE)
+    if(CRXFAST_HAVE_MARCH_NATIVE)
+      set(_march_default "native")
+    endif()
+  endif()
+  set(CRXFAST_MARCH "${_march_default}" CACHE STRING
+      "-march value (native, generic, znver5, x86-64-v3, ...) or MSVC /arch value (AVX2, AVX512)")
+endif()
+set(CRXFAST_ARCH_FLAGS "")
+if(CRXFAST_MARCH AND NOT CRXFAST_MARCH STREQUAL "generic")
+  if(MSVC)
+    set(CRXFAST_ARCH_FLAGS "/arch:${CRXFAST_MARCH}")
+  else()
+    set(CRXFAST_ARCH_FLAGS "-march=${CRXFAST_MARCH}")
+  endif()
+endif()
+message(STATUS "crxfast: LibRaw from ${LIBRAW_SRC}; target ISA flags: '${CRXFAST_ARCH_FLAGS}'")
+
+find_package(Threads REQUIRED)
+
+# ---------------------------------------------------------------- libcrxfast
+add_library(crxfast SHARED src/crxfast.cpp)
+target_include_directories(crxfast PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_definitions(crxfast PRIVATE CRXFAST_BUILD_DLL)
+target_link_libraries(crxfast PRIVATE crxfast_libraw Threads::Threads)
+if(MSVC)
+  target_compile_options(crxfast PRIVATE /O2 /EHsc ${CRXFAST_ARCH_FLAGS})
+else()
+  target_compile_options(crxfast PRIVATE -O3 ${CRXFAST_ARCH_FLAGS})
+  if(NOT APPLE)
+    # keep the statically linked LibRaw out of the exported symbol table
+    target_link_options(crxfast PRIVATE "LINKER:--exclude-libs,ALL")
+  endif()
+endif()
+if(WIN32)
+  set_target_properties(crxfast PROPERTIES PREFIX "" OUTPUT_NAME crxfast)
+endif()
+
+# ---------------------------------------------------------------- tools
+if(CRXFAST_TOOLS)
+  add_executable(crxbench tools/crxbench.cpp)
+  target_link_libraries(crxbench PRIVATE crxfast crxfast_libraw Threads::Threads)
+  if(MSVC)
+    target_compile_options(crxbench PRIVATE /O2 /EHsc)
+  else()
+    target_compile_options(crxbench PRIVATE -O2)
+  endif()
+endif()

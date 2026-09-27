@@ -1,0 +1,30 @@
+# build output
+build/
+build_*/
+build-*/
+cmake-build-*/
+out/
+compile_commands.json
+/*.so
+/*.dll
+/*.dylib
+
+# editors
+.vs/
+.vscode/
+.idea/
+.cache/
+
+# python
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# raw files and benchmark output never belong here
+*.CR3
+*.cr3
+*.crop
+*.log
