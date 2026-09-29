@@ -1721,8 +1721,10 @@ static int idwtInitialize(PlaneComp *comp, int32_t level, const QStep *qStep)
 /* ------------------------------------------------------------------ QP data (LibRaw crxDecodeGolomb*, crxMakeQStep) */
 static CRX_INLINE int32_t crxPrediction(int32_t left, int32_t top, int32_t deltaH, int32_t deltaV)
 {
-  int32_t symb[4] = {left + deltaH, left + deltaH, left, top};
-  return symb[(((deltaV < 0) ^ (deltaH < 0)) << 1) + ((left < top) ^ (deltaH < 0))];
+  /* selects among {left + deltaH, left + deltaH, left, top} without the stack array (whose store and
+   * reload sat on the loop-carried chain through lineBuf1[0]) */
+  int32_t t = ((left < top) ^ (deltaH < 0)) ? top : left;
+  return ((deltaV < 0) ^ (deltaH < 0)) ? t : left + deltaH;
 }
 
 static uint32_t readQP(const uint8_t *buf, uint64_t &bp, size_t lim, int32_t kParam, int *err)
