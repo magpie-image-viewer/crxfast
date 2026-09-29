@@ -2520,7 +2520,9 @@ static int runPlane(PlaneJob *J, bool prefetch, int x0, int y0, int x1, int y1, 
       memset(sb.bandBuf, 0, sb.d->width * sizeof(int32_t));
       return 0;
     }
-    for (int i = 0; i < tile->height; ++i)
+    /* rows from re on are never written into the window: stop there (the bitstream is sequential, so the
+     * rows above it still have to be decoded) */
+    for (int i = 0; i < re; ++i)
     {
       if (decodeLine(sb.bandParam, sb.bandBuf)) return -1;
       writeLine(h, J->plane, imageRow + i, imageCol, sb.bandBuf, tile->width, x0, y0, x1, y1, out, out_stride);
@@ -2684,7 +2686,27 @@ static int decode_rows(crxfast_handle *h, int rs, int re, int x0, int y0, int x1
 
   int rc = 0;
   bool parallel = threads > 1 && jobs.size() > 0 && img.levels > 0;
-  if (!parallel)
+  if (!parallel && threads > 1 && jobs.size() > 1)
+  {
+    /* no wavelet: every plane is one bitstream, so the planes run on their own threads */
+    std::atomic<int> nextp{0};
+    std::atomic<int> fail{0};
+    auto pw = [&]() {
+      for (;;)
+      {
+        int i = nextp.fetch_add(1);
+        if (i >= (int)jobs.size()) break;
+        if (runPlane(&jobs[i], false, x0, y0, x1, y1, out, out_stride)) fail.store(1);
+      }
+    };
+    std::vector<std::thread> th;
+    int np = _min((int)jobs.size(), threads);
+    for (int t = 1; t < np; t++) th.emplace_back(pw);
+    pw();
+    for (auto &t : th) t.join();
+    if (fail.load()) rc = -4;
+  }
+  else if (!parallel)
   {
     for (auto &J : jobs)
       if (runPlane(&J, false, x0, y0, x1, y1, out, out_stride)) { rc = -4; break; }
