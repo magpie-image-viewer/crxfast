@@ -5,7 +5,7 @@ A fast decoder for Canon CR3 raw files (the CRX codec, C-RAW and full RAW) that 
 coordinates. It is a shared library with a plain C API, so it can be used from C, C++ or Python
 (ctypes binding included).
 
-It was written for the r52 focus viewer, which needs a few hundred pixels around the AF point of
+It was written for the Magpie focus viewer, which needs a few hundred pixels around the AF point of
 thousands of frames: decoding only the rows up to the bottom of the window, with the samples
 bit-identical to LibRaw's, cuts the decode time of such a window to about half of LibRaw's full
 unpack at one thread, and further with threads.
