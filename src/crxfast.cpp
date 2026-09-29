@@ -1798,7 +1798,7 @@ static void golombNormal(const uint8_t *buf, uint64_t &bp, size_t lim, int32_t w
 /* quantiser step for a quantisation value (LibRaw crxMakeQStep) */
 static CRX_INLINE uint32_t qStepOf(int32_t quantVal)
 {
-  if (quantVal / 6 >= 6) return q_step_tbl[quantVal % 6] << ((quantVal / 6 - 6) & 0x1f);
+  if (quantVal / 6 >= 6) return (uint32_t)q_step_tbl[quantVal % 6] << ((quantVal / 6 - 6) & 0x1f);
   return q_step_tbl[MAXV(0, quantVal % 6)] >> (6 - quantVal / 6);
 }
 
@@ -2340,7 +2340,7 @@ static int setupPlane(PlaneJob *J)
   for (int b = 0; b < nb; b++)
   {
     uint32_t w = comp->bands[b].width;
-    paramBytes += sizeof(BandParam) + sizeof(int32_t) * (2 * w + 4) + sizeof(int32_t) * w + 64;
+    paramBytes += sizeof(BandParam) + sizeof(int32_t) * (2 * w + 4) + sizeof(int32_t) * w + 128;
   }
   J->paramStore.assign(paramBytes, 0);
   uint8_t *ps = J->paramStore.data();
@@ -2369,6 +2369,7 @@ static int setupPlane(PlaneJob *J)
         roundedBitsMask = comp->roundedBitsMask;
         supportsPartial = true;
       }
+      ps = (uint8_t *)(((uintptr_t)ps + 63) & ~(uintptr_t)63); /* BandParam needs 8-byte alignment */
       BandParam *param = (BandParam *)ps;
       ps += sizeof(BandParam);
       ps = (uint8_t *)(((uintptr_t)ps + 63) & ~(uintptr_t)63);
