@@ -1732,7 +1732,19 @@ static uint32_t readQP(const uint8_t *buf, uint64_t &bp, size_t lim, int32_t kPa
   {
     if ((bp >> 3) >= lim) { *err = 1; return 0; }
     uint64_t w = br_peek(buf, bp);
-    if (w) { int c = clz64(w); z += c; bp += c + 1; break; }
+    if (w)
+    {
+      int c = clz64(w);
+      /* the peek holds at least 57 valid bits: when the unary part and the suffix both fit, take the
+       * suffix from the same word instead of peeking again */
+      if (z == 0 && c < 23 && c + 1 + kParam <= 57)
+      {
+        bp += (uint64_t)(c + 1 + kParam);
+        if (!kParam) return (uint32_t)c;
+        return (uint32_t)((w << (c + 1)) >> (64 - kParam)) | ((uint32_t)c << kParam);
+      }
+      z += c; bp += c + 1; break;
+    }
     int valid = 64 - (int)(bp & 7);
     z += valid;
     bp += valid;
@@ -1781,9 +1793,27 @@ static void golombNormal(const uint8_t *buf, uint64_t &bp, size_t lim, int32_t w
 
 #define MAXV(a, b) ((a) > (b) ? (a) : (b))
 
+/* quantiser step for a quantisation value (LibRaw crxMakeQStep) */
+static CRX_INLINE uint32_t qStepOf(int32_t quantVal)
+{
+  if (quantVal / 6 >= 6) return q_step_tbl[quantVal % 6] << ((quantVal / 6 - 6) & 0x1f);
+  return q_step_tbl[MAXV(0, quantVal % 6)] >> (6 - quantVal / 6);
+}
+
+/* qStepOf over a small range of values as a table: the two divisions per entry dominate the
+ * table build otherwise (about a third of crxfast_open on a level-3 file) */
+struct QStepLut
+{
+  static const int32_t LO = -64, HI = 1024;
+  uint32_t v[HI - LO];
+  QStepLut() { for (int32_t q = LO; q < HI; ++q) v[q - LO] = qStepOf(q); }
+  CRX_INLINE uint32_t operator()(int32_t q) const { return (uint32_t)(q - LO) < (uint32_t)(HI - LO) ? v[q - LO] : qStepOf(q); }
+};
+
 static int makeQStep(int levels, TileDesc *tile, const int32_t *qpTable)
 {
   if (levels > 3 || levels < 1) return -1;
+  const QStepLut lut;
   int qpWidth = (tile->width >> 3) + ((tile->width & 7) != 0);
   int qpHeight = (tile->height >> 1) + (tile->height & 1);
   int qpHeight4 = (tile->height >> 2) + ((tile->height & 3) != 0);
@@ -1812,10 +1842,7 @@ static int makeQStep(int levels, TileDesc *tile, const int32_t *qpTable)
       {
         int32_t quantVal = qpTable[row0Idx++] + qpTable[row1Idx++] + qpTable[row2Idx++] + qpTable[row3Idx++];
         quantVal = ((quantVal < 0) * 3 + quantVal) >> 2;
-        if (quantVal / 6 >= 6)
-          *qStepTbl = q_step_tbl[quantVal % 6] << ((quantVal / 6 - 6) & 0x1f);
-        else
-          *qStepTbl = q_step_tbl[MAXV(0, quantVal % 6)] >> (6 - quantVal / 6);
+        *qStepTbl = lut(quantVal);
       }
     }
     ++qStep;
@@ -1831,10 +1858,7 @@ static int makeQStep(int levels, TileDesc *tile, const int32_t *qpTable)
       for (int qpCol = 0; qpCol < qpWidth; ++qpCol, ++qStepTbl)
       {
         int32_t quantVal = (qpTable[row0Idx++] + qpTable[row1Idx++]) / 2;
-        if (quantVal / 6 >= 6)
-          *qStepTbl = q_step_tbl[quantVal % 6] << ((quantVal / 6 - 6) & 0x1f);
-        else
-          *qStepTbl = q_step_tbl[MAXV(0, quantVal % 6)] >> (6 - quantVal / 6);
+        *qStepTbl = lut(quantVal);
       }
     }
     ++qStep;
@@ -1844,11 +1868,7 @@ static int makeQStep(int levels, TileDesc *tile, const int32_t *qpTable)
     qStep->width = qpWidth;
     qStep->height = qpHeight;
     for (int qpRow = 0; qpRow < qpHeight; ++qpRow)
-      for (int qpCol = 0; qpCol < qpWidth; ++qpCol, ++qStepTbl, ++qpTable)
-        if (*qpTable / 6 >= 6)
-          *qStepTbl = q_step_tbl[*qpTable % 6] << ((*qpTable / 6 - 6) & 0x1f);
-        else
-          *qStepTbl = q_step_tbl[MAXV(0, (*qpTable % 6))] >> (6 - *qpTable / 6);
+      for (int qpCol = 0; qpCol < qpWidth; ++qpCol, ++qStepTbl, ++qpTable) *qStepTbl = lut(*qpTable);
     break;
   }
   return 0;
