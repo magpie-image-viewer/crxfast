@@ -11,6 +11,7 @@
 load() without a path looks for the library in the environment variable CRXFAST_LIB, then in
 ../build and ../build/Release next to this file.
 """
+
 import ctypes as C
 import os
 import sys
@@ -21,36 +22,78 @@ ABI_VERSION = 1
 
 # bits of Meta.valid (CRXFAST_R5M2_* in crxfast.h)
 META_BITS = {
-    'power_on_time': 0x001, 'capture_time': 0x002, 'format_file_number': 0x004, 'power_on_file_number': 0x008,
-    'wake_file_number': 0x010, 'power_on_directory_number': 0x020, 'burst_shot_number': 0x040,
-    'image_stabilization_mode': 0x080, 'af_tracking': 0x100,
+    'power_on_time': 0x001,
+    'capture_time': 0x002,
+    'format_file_number': 0x004,
+    'power_on_file_number': 0x008,
+    'wake_file_number': 0x010,
+    'power_on_directory_number': 0x020,
+    'burst_shot_number': 0x040,
+    'image_stabilization_mode': 0x080,
+    'af_tracking': 0x100,
 }
 
 
 class Info(C.Structure):
     """Mirror of crxfast_info in crxfast.h (field order and types must match)."""
+
     _fields_ = [
-        ('raw_width', C.c_int), ('raw_height', C.c_int), ('plane_width', C.c_int), ('plane_height', C.c_int),
-        ('cleft', C.c_int), ('ctop', C.c_int), ('cwidth', C.c_int), ('cheight', C.c_int),
-        ('left_margin', C.c_int), ('top_margin', C.c_int), ('width', C.c_int), ('height', C.c_int),
-        ('nbits', C.c_int), ('maximum', C.c_int), ('cfa_layout', C.c_int), ('filters', C.c_uint),
-        ('black', C.c_int), ('cblack', C.c_int * 4), ('canon_black', C.c_int * 4), ('canon_white', C.c_int),
-        ('cam_mul', C.c_float * 4), ('pre_mul', C.c_float * 4), ('rgb_cam', (C.c_float * 4) * 3),
-        ('cam_xyz', (C.c_float * 3) * 4), ('levels', C.c_int), ('nplanes', C.c_int), ('iso', C.c_int),
-        ('shutter', C.c_float), ('aperture', C.c_float), ('focal_len', C.c_float),
-        ('cr3_version', C.c_int), ('enc_type', C.c_int), ('tiles_x', C.c_int), ('tiles_y', C.c_int),
+        ('raw_width', C.c_int),
+        ('raw_height', C.c_int),
+        ('plane_width', C.c_int),
+        ('plane_height', C.c_int),
+        ('cleft', C.c_int),
+        ('ctop', C.c_int),
+        ('cwidth', C.c_int),
+        ('cheight', C.c_int),
+        ('left_margin', C.c_int),
+        ('top_margin', C.c_int),
+        ('width', C.c_int),
+        ('height', C.c_int),
+        ('nbits', C.c_int),
+        ('maximum', C.c_int),
+        ('cfa_layout', C.c_int),
+        ('filters', C.c_uint),
+        ('black', C.c_int),
+        ('cblack', C.c_int * 4),
+        ('canon_black', C.c_int * 4),
+        ('canon_white', C.c_int),
+        ('cam_mul', C.c_float * 4),
+        ('pre_mul', C.c_float * 4),
+        ('rgb_cam', (C.c_float * 4) * 3),
+        ('cam_xyz', (C.c_float * 3) * 4),
+        ('levels', C.c_int),
+        ('nplanes', C.c_int),
+        ('iso', C.c_int),
+        ('shutter', C.c_float),
+        ('aperture', C.c_float),
+        ('focal_len', C.c_float),
+        ('cr3_version', C.c_int),
+        ('enc_type', C.c_int),
+        ('tiles_x', C.c_int),
+        ('tiles_y', C.c_int),
     ]
 
 
 class Meta(C.Structure):
     """Mirror of crxfast_r5m2_meta in crxfast.h (field order and types must match)."""
+
     _fields_ = [
-        ('valid', C.c_uint32), ('power_on_time', C.c_uint32), ('capture_time', C.c_uint32),
-        ('burst_shot_number', C.c_uint32), ('image_stabilization_mode', C.c_int32),
-        ('format_file_number', C.c_uint16), ('power_on_directory_number', C.c_uint16),
-        ('power_on_file_number', C.c_uint16), ('wake_file_number', C.c_uint16),
-        ('af_tracking_area', C.c_uint16 * 4), ('af_sampling_rate', C.c_uint8), ('af_detected_subject', C.c_uint8),
-        ('af_tracking_target', C.c_uint8), ('af_detected_parts', C.c_uint8), ('af_eye_used', C.c_uint8),
+        ('valid', C.c_uint32),
+        ('power_on_time', C.c_uint32),
+        ('capture_time', C.c_uint32),
+        ('burst_shot_number', C.c_uint32),
+        ('image_stabilization_mode', C.c_int32),
+        ('format_file_number', C.c_uint16),
+        ('power_on_directory_number', C.c_uint16),
+        ('power_on_file_number', C.c_uint16),
+        ('wake_file_number', C.c_uint16),
+        ('af_tracking_area', C.c_uint16 * 4),
+        ('af_sampling_rate', C.c_uint8),
+        ('af_detected_subject', C.c_uint8),
+        ('af_tracking_target', C.c_uint8),
+        ('af_detected_parts', C.c_uint8),
+        ('af_eye_used', C.c_uint8),
         ('reserved', C.c_uint8 * 3),
     ]
 
@@ -68,8 +111,11 @@ def candidates():
     if env:
         return [env]
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
-    return [os.path.normpath(os.path.join(root, d, n))
-            for d in ('build', os.path.join('build', 'Release')) for n in library_names()]
+    return [
+        os.path.normpath(os.path.join(root, d, n))
+        for d in ('build', os.path.join('build', 'Release'))
+        for n in library_names()
+    ]
 
 
 def load(path=None):
@@ -83,8 +129,10 @@ def load(path=None):
     lib.crxfast_abi_version.restype = C.c_int
     lib.crxfast_info_size.restype = C.c_int
     if lib.crxfast_abi_version() != ABI_VERSION or lib.crxfast_info_size() != C.sizeof(Info):
-        raise OSError('%s: ABI %d / info size %d, this binding expects ABI %d / info size %d'
-                      % (path, lib.crxfast_abi_version(), lib.crxfast_info_size(), ABI_VERSION, C.sizeof(Info)))
+        raise OSError(
+            '%s: ABI %d / info size %d, this binding expects ABI %d / info size %d'
+            % (path, lib.crxfast_abi_version(), lib.crxfast_info_size(), ABI_VERSION, C.sizeof(Info))
+        )
     lib.crxfast_open.restype = C.c_void_p
     lib.crxfast_open.argtypes = [C.c_char_p]
     lib.crxfast_close.argtypes = [C.c_void_p]
@@ -99,8 +147,9 @@ def load(path=None):
     if hasattr(lib, 'crxfast_r5m2_meta_path'):
         lib.crxfast_r5m2_meta_size.restype = C.c_int
         if lib.crxfast_r5m2_meta_size() != C.sizeof(Meta):
-            raise OSError('%s: r5m2 meta size %d, this binding expects %d'
-                          % (path, lib.crxfast_r5m2_meta_size(), C.sizeof(Meta)))
+            raise OSError(
+                '%s: r5m2 meta size %d, this binding expects %d' % (path, lib.crxfast_r5m2_meta_size(), C.sizeof(Meta))
+            )
         lib.crxfast_get_camera_info.argtypes = [C.c_void_p, C.c_char_p, C.c_int, C.POINTER(C.c_int)]
         lib.crxfast_get_r5m2_meta.argtypes = [C.c_void_p, C.POINTER(Meta)]
         lib.crxfast_camera_info_path.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.POINTER(C.c_int)]
@@ -144,8 +193,7 @@ def decode_window(lib, h, x0, y0, x1, y1, plane_mask=15, threads=1, guard=0, out
         out = np.zeros((y1 - y0, x1 - x0), dtype=np.uint16)
     if out.dtype != np.uint16 or out.shape != (y1 - y0, x1 - x0) or out.strides[1] != 2:
         raise ValueError('out must be a uint16 array of shape (y1-y0, x1-x0) with contiguous rows')
-    r = lib.crxfast_decode_window(h, x0, y0, x1, y1, plane_mask, threads, guard,
-                                  out.ctypes.data, out.strides[0] // 2)
+    r = lib.crxfast_decode_window(h, x0, y0, x1, y1, plane_mask, threads, guard, out.ctypes.data, out.strides[0] // 2)
     if r:
         raise RuntimeError(_err(lib))
     return out

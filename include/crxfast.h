@@ -40,33 +40,33 @@ extern "C" {
 typedef struct crxfast_handle crxfast_handle;
 
 typedef struct crxfast_info {
-  int raw_width, raw_height;    /* sensor (Bayer mosaic) size, as LibRaw raw_width/raw_height */
-  int plane_width, plane_height; /* raw_width/2, raw_height/2 */
-  int cleft, ctop, cwidth, cheight; /* LibRaw raw_inset_crops[0]: the visible image within the sensor */
-  int left_margin, top_margin, width, height; /* LibRaw sizes.left_margin, top_margin, width, height */
-  int nbits;                    /* bit depth of the coded samples (14 for the R5 II) */
-  int maximum;                  /* (1 << nbits) - 1 */
-  int cfa_layout;               /* 0: RG/GB, 1: GR/BG, 2: GB/RG, 3: BG/GR (CRX plane order R, G1, G2, B) */
-  unsigned filters;             /* LibRaw idata.filters */
-  int black;                    /* LibRaw color.black after open: 0 for the R5 II. LibRaw::unpack() later sets
+    int raw_width, raw_height;    /* sensor (Bayer mosaic) size, as LibRaw raw_width/raw_height */
+    int plane_width, plane_height; /* raw_width/2, raw_height/2 */
+    int cleft, ctop, cwidth, cheight; /* LibRaw raw_inset_crops[0]: the visible image within the sensor */
+    int left_margin, top_margin, width, height; /* LibRaw sizes.left_margin, top_margin, width, height */
+    int nbits;                    /* bit depth of the coded samples (14 for the R5 II) */
+    int maximum;                  /* (1 << nbits) - 1 */
+    int cfa_layout;               /* 0: RG/GB, 1: GR/BG, 2: GB/RG, 3: BG/GR (CRX plane order R, G1, G2, B) */
+    unsigned filters;             /* LibRaw idata.filters */
+    int black;                    /* LibRaw color.black after open: 0 for the R5 II. LibRaw::unpack() later sets
                                  * black = canon_black[0] (2048 on the R5 II); crxfast never runs unpack, so use
                                  * canon_black[] / canon_white for the levels of the decoded samples. */
-  int cblack[4];                /* LibRaw color.cblack[0..3] after open */
-  int canon_black[4];           /* Canon makernotes ChannelBlackLevel[0..3] in LibRaw colour-index order:
+    int cblack[4];                /* LibRaw color.cblack[0..3] after open */
+    int canon_black[4];           /* Canon makernotes ChannelBlackLevel[0..3] in LibRaw colour-index order:
                                  * [0] R, [1] G on the red rows, [2] B, [3] G on the blue rows (LibRaw stores the
                                  * camera's R, G, G, B values through RGGB_2_RGBG) */
-  int canon_white;              /* Canon makernotes NormalWhiteLevel */
-  float cam_mul[4];             /* camera white balance multipliers (LibRaw color.cam_mul) */
-  float pre_mul[4];             /* LibRaw color.pre_mul */
-  float rgb_cam[3][4];          /* LibRaw color.rgb_cam */
-  float cam_xyz[4][3];          /* LibRaw color.cam_xyz */
-  int levels;                   /* wavelet levels (3 for C-RAW) */
-  int nplanes;                  /* 4 */
-  int iso;                      /* other.iso_speed */
-  float shutter, aperture, focal_len;
-  int cr3_version;              /* CRX header version (0x200) */
-  int enc_type;                 /* CRX encType (0 for C-RAW) */
-  int tiles_x, tiles_y;         /* CRX tile grid (1 x 1 for the R5 II) */
+    int canon_white;              /* Canon makernotes NormalWhiteLevel */
+    float cam_mul[4];             /* camera white balance multipliers (LibRaw color.cam_mul) */
+    float pre_mul[4];             /* LibRaw color.pre_mul */
+    float rgb_cam[3][4];          /* LibRaw color.rgb_cam */
+    float cam_xyz[4][3];          /* LibRaw color.cam_xyz */
+    int levels;                   /* wavelet levels (3 for C-RAW) */
+    int nplanes;                  /* 4 */
+    int iso;                      /* other.iso_speed */
+    float shutter, aperture, focal_len;
+    int cr3_version;              /* CRX header version (0x200) */
+    int enc_type;                 /* CRX encType (0 for C-RAW) */
+    int tiles_x, tiles_y;         /* CRX tile grid (1 x 1 for the R5 II) */
 } crxfast_info;
 
 /* Opens a CR3 file: parses the container with LibRaw and reads the CRX mdat header.
@@ -86,8 +86,8 @@ CRXFAST_API int crxfast_get_info(const crxfast_handle *h, crxfast_info *info);
  * threads: 0 or 1 = single-threaded; n > 1 uses n worker threads for the subband bitstreams and
  * the per-plane wavelet.
  * Returns 0 on success, negative on error. */
-CRXFAST_API int crxfast_decode_window(crxfast_handle *h, int x0, int y0, int x1, int y1, int plane_mask,
-                                      int threads, int guard, uint16_t *out, int out_stride);
+CRXFAST_API int crxfast_decode_window(crxfast_handle *h, int x0, int y0, int x1, int y1, int plane_mask, int threads,
+                                      int guard, uint16_t *out, int out_stride);
 
 /* Decodes the full sensor into out (raw_height rows of out_stride elements). */
 CRXFAST_API int crxfast_decode_full(crxfast_handle *h, int plane_mask, int threads, uint16_t *out, int out_stride);
@@ -128,22 +128,23 @@ CRXFAST_API void crxfast_last_rows(const crxfast_handle *h, int *rs, int *re);
  * valid bit is clear is zero. Offsets are CameraInfo offsets; multi-byte values use the byte order of the TIFF IFD
  * (little-endian on every file seen) except burst_shot_number, which is big-endian. */
 typedef struct crxfast_r5m2_meta {
-  uint32_t valid;              /* CRXFAST_R5M2_* bits */
-  uint32_t power_on_time;      /* 0x084b u32: power-on moment, Unix-time encoding of the camera's local time (no zone) */
-  uint32_t capture_time;       /* 0x084f u32: capture time, same encoding, whole seconds */
-  uint32_t burst_shot_number;  /* 0x0f70 u32 big-endian: 1 for a single shot or the first of a burst, then +1 */
-  int32_t image_stabilization_mode; /* 0x1122 s8: -1 n/a, 0 mode 1, 1 mode 2, 2 mode 3 */
-  uint16_t format_file_number;         /* 0x0861 u16 */
-  uint16_t power_on_directory_number;  /* 0x0867 u16 */
-  uint16_t power_on_file_number;       /* 0x0865 u16 */
-  uint16_t wake_file_number;           /* 0x0869 u16 */
-  uint16_t af_tracking_area[4];        /* newest AF record + 0x94, four u16 */
-  uint8_t af_sampling_rate;            /* record + 0x1a */
-  uint8_t af_detected_subject;         /* record + 0x8b: 0 n/a, 1-4 none, 5 person, 6 cat, 7 dog or bird, 8 horse, 9 vehicle */
-  uint8_t af_tracking_target;          /* record + 0x8f, low 4 bits: 0 n/a, 1 none, 2 head, 3 body, 4 face, 5 eye */
-  uint8_t af_detected_parts;           /* (u16 at record + 0x92 & 0x7c) >> 2: bit 0 head, 1 body, 2 face, 3 eye, 4 both eyes */
-  uint8_t af_eye_used;                 /* record + 0x9d, low 2 bits: 0 n/a, 1 left, 2 right, 3 unresolved */
-  uint8_t reserved[3];
+    uint32_t valid;              /* CRXFAST_R5M2_* bits */
+    uint32_t power_on_time; /* 0x084b u32: power-on moment, Unix-time encoding of the camera's local time (no zone) */
+    uint32_t capture_time; /* 0x084f u32: capture time, same encoding, whole seconds */
+    uint32_t burst_shot_number; /* 0x0f70 u32 big-endian: 1 for a single shot or the first of a burst, then +1 */
+    int32_t image_stabilization_mode; /* 0x1122 s8: -1 n/a, 0 mode 1, 1 mode 2, 2 mode 3 */
+    uint16_t format_file_number; /* 0x0861 u16 */
+    uint16_t power_on_directory_number; /* 0x0867 u16 */
+    uint16_t power_on_file_number; /* 0x0865 u16 */
+    uint16_t wake_file_number; /* 0x0869 u16 */
+    uint16_t af_tracking_area[4]; /* newest AF record + 0x94, four u16 */
+    uint8_t af_sampling_rate; /* record + 0x1a */
+    uint8_t
+        af_detected_subject; /* record + 0x8b: 0 n/a, 1-4 none, 5 person, 6 cat, 7 dog or bird, 8 horse, 9 vehicle */
+    uint8_t af_tracking_target; /* record + 0x8f, low 4 bits: 0 n/a, 1 none, 2 head, 3 body, 4 face, 5 eye */
+    uint8_t af_detected_parts; /* (u16 at record + 0x92 & 0x7c) >> 2: bit 0 head, 1 body, 2 face, 3 eye, 4 both eyes */
+    uint8_t af_eye_used; /* record + 0x9d, low 2 bits: 0 n/a, 1 left, 2 right, 3 unresolved */
+    uint8_t reserved[3];
 } crxfast_r5m2_meta;
 
 /* Copies the raw CameraInfo block into buf (at most cap bytes) and returns its full length (0x1123 to 65536, 4608
