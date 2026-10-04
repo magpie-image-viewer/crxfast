@@ -160,9 +160,11 @@ static int64_t crx_pread(crx_fd fd, void *buf, size_t n, int64_t off)
 #endif
 
 /* ------------------------------------------------------------------ bitstream */
-/* Worst-case bits one subband line can consume: 4240 columns * (41 zeros + 1 + 21) bits < 34 KB,
- * plus run-mode overhead. 96 KiB keeps a comfortable margin. */
-static const size_t LINE_MARGIN_BYTES = 96 * 1024;
+/* Bytes that must be buffered ahead of the bit position before a line is decoded. A symbol takes
+ * at most 64 bits (41 zeros + 1 + 21, or z + 1 + k with z <= 40 and k <= 15, plus a run flag),
+ * and a run takes fewer bits than the columns it covers, so one line of w columns needs at most
+ * 8 * w bytes; the slack covers the per-line run tail. */
+static size_t lineMarginBytes(uint32_t width) { return (size_t)width * 8 + 4096; }
 static const size_t PAD_BYTES = 64;       /* zero bytes after the buffered data (reads run up to ~40 past it) */
 static const size_t SLOW_LIMIT_BYTES = 32; /* slow symbol paths stop this far past the buffered data */
 static const size_t CHUNK_BYTES = 512 * 1024;
@@ -175,20 +177,27 @@ struct Br
   uint64_t bitpos;   /* bit position in buf */
   int64_t next_off;  /* next file offset to read */
   int64_t remaining; /* bytes of this stream not yet read */
+  size_t margin;     /* bytes kept buffered ahead of the bit position (lineMarginBytes) */
+  size_t first;      /* size of the first read; 0 once it is done */
   crx_fd fd;
   int error;
 };
 
-static int br_init(Br *br, crx_fd fd, int64_t off, int64_t size, size_t first_chunk)
+/* first_chunk: bytes of the first read (the expected share of the stream, see setupPlane);
+ * later refills read up to CHUNK_BYTES */
+static int br_init(Br *br, crx_fd fd, int64_t off, int64_t size, size_t first_chunk, size_t margin)
 {
   memset(br, 0, sizeof(*br));
   br->fd = fd;
   br->next_off = off;
   br->remaining = size;
-  size_t cap = first_chunk;
-  if (cap < CHUNK_BYTES) cap = CHUNK_BYTES;
+  br->margin = margin;
+  if (first_chunk < 2 * margin) first_chunk = 2 * margin;
+  if ((int64_t)first_chunk > size) first_chunk = (size_t)size;
+  br->first = first_chunk;
+  size_t cap = first_chunk > CHUNK_BYTES ? first_chunk : CHUNK_BYTES;
   if ((int64_t)cap > size) cap = (size_t)size;
-  cap += LINE_MARGIN_BYTES;
+  cap += margin;
   br->cap = cap;
   br->buf = (uint8_t *)malloc(cap + PAD_BYTES);
   if (!br->buf) return -1;
@@ -202,7 +211,7 @@ static void br_free(Br *br)
   br->buf = 0;
 }
 
-/* Make sure at least LINE_MARGIN_BYTES are buffered ahead of the bit position (or the stream is
+/* Make sure at least br->margin bytes are buffered ahead of the bit position (or the stream is
  * exhausted). Called once per line. */
 static CRX_NOINLINE int br_refill(Br *br)
 {
@@ -213,7 +222,13 @@ static CRX_NOINLINE int br_refill(Br *br)
   br->filled = keep;
   br->bitpos &= 7;
   size_t want = br->cap - keep;
-  if (want > CHUNK_BYTES && keep) want = _min(want, _min(CHUNK_BYTES, br->cap - keep));
+  if (br->first)
+  {
+    if (want > br->first) want = br->first;
+    br->first = 0;
+  }
+  else if (want > CHUNK_BYTES)
+    want = CHUNK_BYTES;
   if ((int64_t)want > br->remaining) want = (size_t)br->remaining;
   if (want)
   {
@@ -230,7 +245,7 @@ static CRX_NOINLINE int br_refill(Br *br)
 
 static CRX_INLINE int br_ensure(Br *br)
 {
-  if (LIKELY((br->filled << 3) - br->bitpos >= LINE_MARGIN_BYTES * 8 || br->remaining == 0)) return 0;
+  if (LIKELY((br->filled << 3) - br->bitpos >= br->margin * 8 || br->remaining == 0)) return 0;
   return br_refill(br);
 }
 
@@ -2307,7 +2322,7 @@ static int paramInit(BandParam *param, crx_fd fd, int64_t off, int64_t size, uin
   param->supportsPartial = supportsPartial;
   param->sParam = param->kParam = 0;
   param->lineBuf0 = param->lineBuf1 = param->lineBuf2 = 0;
-  if (br_init(&param->br, fd, off, size, firstChunk)) return -1;
+  if (br_init(&param->br, fd, off, size, firstChunk, lineMarginBytes(subbandWidth))) return -1;
   return 0;
 }
 
@@ -2377,9 +2392,12 @@ static int setupPlane(PlaneJob *J)
       ps += sizeof(int32_t) * (2 * d.width + 4);
       int32_t *nonProgr = supportsPartial ? 0 : (int32_t *)ps;
       ps += sizeof(int32_t) * d.width;
-      /* first read: the share of the stream we expect to need for the row window, plus slack */
+      /* first read: the share of the stream we expect to need for the row window (the coded size
+       * of a row varies by a few percent around the mean), plus the line margin; a short estimate
+       * only costs another refill */
       int need = bandRowsNeeded(img, b, J->re, d.height);
-      size_t first = (size_t)((double)d.dataSize * (need + 1) / (d.height ? d.height : 1) * 1.05) + 64 * 1024;
+      size_t first = (size_t)((double)d.dataSize * (need + 1) / (d.height ? d.height : 1) * 1.04) +
+                     lineMarginBytes(d.width) + 16 * 1024;
       if (paramInit(param, h->fd, sb.mdatOffset, d.dataSize, d.width, d.height, supportsPartial, roundedBitsMask, first,
                     paramData, nonProgr))
         return -1;
