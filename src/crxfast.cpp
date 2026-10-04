@@ -495,7 +495,9 @@ static CRX_INLINE void decodeSymbolL1(BandParam *param, const uint8_t *buf, uint
   param->lineBuf1[1] += -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1);
   if (notEOL)
   {
-    int32_t nextDelta = (param->lineBuf0[2] - param->lineBuf0[1]) << 1;
+    /* unsigned arithmetic: the difference is often negative, and shifting a negative value left is
+     * undefined before C++20 (the result is the same two's complement value) */
+    int32_t nextDelta = (int32_t)(((uint32_t)param->lineBuf0[2] - (uint32_t)param->lineBuf0[1]) << 1);
     bitCode = (bitCode + _abs(nextDelta)) >> 1;
     ++param->lineBuf0;
   }
