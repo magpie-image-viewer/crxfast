@@ -140,6 +140,7 @@ static int64_t crx_pread(crx_fd fd, void *buf, size_t n, int64_t off)
   }
   return (int64_t)done;
 }
+static void crx_willneed(crx_fd, int64_t, int64_t) {}
 #else
 typedef int crx_fd;
 static const crx_fd CRX_BADFD = -1;
@@ -156,6 +157,20 @@ static int64_t crx_pread(crx_fd fd, void *buf, size_t n, int64_t off)
     done += (size_t)r;
   }
   return (int64_t)done;
+}
+/* Asks the kernel to start reading [off, off + n) into the page cache without waiting for it. */
+static void crx_willneed(crx_fd fd, int64_t off, int64_t n)
+{
+#if defined(POSIX_FADV_WILLNEED)
+  (void)posix_fadvise(fd, (off_t)off, (off_t)n, POSIX_FADV_WILLNEED);
+#elif defined(F_RDADVISE)
+  struct radvisory ra;
+  ra.ra_offset = (off_t)off;
+  ra.ra_count = (int)_min(n, (int64_t)0x7fffffff);
+  (void)fcntl(fd, F_RDADVISE, &ra);
+#else
+  (void)fd, (void)off, (void)n;
+#endif
 }
 #endif
 
@@ -2402,6 +2417,9 @@ static int setupPlane(PlaneJob *J)
                     paramData, nonProgr))
         return -1;
       sb.bandParam = param;
+      /* start the read of every band now: the planes and bands are decoded one after the other,
+       * so the reads of the later ones overlap the decoding of the earlier ones */
+      crx_willneed(h->fd, sb.mdatOffset, (int64_t)param->br.first);
     }
   }
 
