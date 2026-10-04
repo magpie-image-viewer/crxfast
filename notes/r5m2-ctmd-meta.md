@@ -30,10 +30,13 @@ read from the CameraInfo block of the CTMD track.
 - AddressSanitizer + UndefinedBehaviorSanitizer build: 50 real files and 71 truncated or
   byte-corrupted copies (made in scratch) through all four call forms: 0 reports.
 
-## LensPowerOnCount of 4608
+## LensInitializationCount of 4608
 
-Some frames show a LensPowerOnCount of 4608 (0x1200) in the Magpie viewer. It is not a decoding
-fault. LensPowerOnCount, LensFocusDriveCount and LensDriveCount2 are not CTMD fields: they come
+This counter was called LensPowerOnCount until 2026-10-05. It counts lens initialisations
+(one per power-on and one per IS switch flip); the camera reads it at power-on only.
+
+Some frames show a LensInitializationCount of 4608 (0x1200) in the Magpie viewer. It is not a decoding
+fault. LensInitializationCount, LensFocusDriveCount and LensDriveCount2 are not CTMD fields: they come
 from the CMT3 LensInfo block (3-byte big-endian values at bytes 6, 9 and 12), so this library does
 not export them. The RF100-500 counter really counts 4539 (12 Sep), 4608 (15 Sep), 4630 (24 Sep)
 in step with the lens focus drive count, and the exiftool fork reads 4608 on the same frames.
