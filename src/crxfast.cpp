@@ -1289,6 +1289,7 @@ static CRX_INLINE int bandLine(Subband *band, const QStep *qStep)
   return decodeLineIQ(band, qStep, band->bandBuf);
 }
 
+// clang-format off
 /* ------------------------------------------------------------------ inverse 5/3 wavelet (verbatim from LibRaw) */
 static void horizontal53(int32_t *lineBufLA, int32_t *lineBufLB, Wavelet *wavelet, uint32_t tileFlag)
 {
@@ -1750,6 +1751,7 @@ static int idwtInitialize(PlaneComp *comp, int32_t level, const QStep *qStep)
   }
   return 0;
 }
+// clang-format on
 
 /* ------------------------------------------------------------------ QP data (LibRaw crxDecodeGolomb*, crxMakeQStep) */
 static CRX_INLINE int32_t crxPrediction(int32_t left, int32_t top, int32_t deltaH, int32_t deltaV)

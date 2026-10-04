@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Copyright (c) 2026 the magpie-image-viewer authors
+"""Pre-commit check: the staged files must be formatted (see CONTRIBUTING.md, "Style").
+
+Checks the staged content, not the working tree, of
+  - Python files (*.py): ruff format --check   (settings: pyproject.toml)
+  - C and C++ files (*.cpp, *.h, *.inl): clang-format --dry-run -Werror   (settings: .clang-format; the
+    third-party code under src/third_party/ is never reformatted)
+A file that is not formatted blocks the commit, and the hook prints the command that fixes it. A formatter that is
+not installed only prints a warning with the install command, and the commit goes ahead. The pinned versions are in
+requirements-dev.txt; a different version only gets a warning.
+
+Install with `python tools/install_hooks.py`. Skip once with `git commit --no-verify`.
+Standard library only; runs on Linux, macOS and Windows (through the shell that comes with Git for Windows).
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+PY_EXT = ('.py',)
+C_EXT = ('.c', '.h', '.cc', '.cpp', '.hpp', '.inl')
+WINDOWS = os.name == 'nt'
+
+
+def git(*args, **kw):
+    """-> CompletedProcess of `git <args>` with bytes output"""
+    return subprocess.run(['git', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+
+
+def repo_root():
+    return git('rev-parse', '--show-toplevel').stdout.decode().strip()
+
+
+def venv_bins(root):
+    """-> bin folders of the repository's virtual environments, in the order launch.py looks for them: the folders under
+    $MAGPIE_DATA, then <repo>/.venv, also of the main checkout when this is a git worktree"""
+    roots = []
+    data = os.environ.get('MAGPIE_DATA')
+    if data:
+        roots += [os.path.join(data, v) for v in ('_venv_gpu', '_venv_det', '_venv_viewer')]
+    roots.append(os.path.join(root, '.venv'))
+    common = git('rev-parse', '--git-common-dir', cwd=root).stdout.decode().strip()
+    if common:
+        main = os.path.dirname(os.path.abspath(os.path.join(root, common)))
+        if os.path.normcase(main) != os.path.normcase(root):
+            roots.append(os.path.join(main, '.venv'))
+    return [os.path.join(r, 'Scripts' if WINDOWS else 'bin') for r in roots if os.path.isdir(r)]
+
+
+def find_tool(name, root):
+    """-> path of the executable `name` found in PATH, then in the virtual environments; None when missing"""
+    found = shutil.which(name)
+    if found:
+        return found
+    for b in venv_bins(root):
+        found = shutil.which(name, path=b)
+        if found:
+            return found
+    return None
+
+
+def pinned(root, package):
+    """-> the version pinned for `package` in requirements-dev.txt, or None"""
+    try:
+        with open(os.path.join(root, 'requirements-dev.txt'), encoding='utf-8') as f:
+            for line in f:
+                m = re.match(r'\s*' + re.escape(package) + r'\s*==\s*([\w.]+)', line, re.I)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return None
+
+
+def version_of(exe):
+    """-> the first version number a tool prints for --version, or None"""
+    try:
+        out = subprocess.run([exe, '--version'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        m = re.search(r'\d+\.\d+(?:\.\d+)?', out.stdout.decode(errors='replace'))
+        return m.group(0) if m else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def staged_files(root):
+    """-> staged paths (added, copied, modified, renamed) relative to the repository root, '/'-separated"""
+    out = git('diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z', cwd=root).stdout.decode('utf-8', 'replace')
+    return [p for p in out.split('\0') if p]
+
+
+def staged_text(root, path):
+    """-> the staged content of `path` as bytes"""
+    return git('show', ':' + path, cwd=root).stdout
+
+
+def run_on(cmd, data, root):
+    """-> True when `cmd` accepts `data` on stdin (exit status 0)"""
+    return subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=root).returncode == 0
+
+
+def check_python(root, files, problems, warnings):
+    exe = find_tool('ruff', root)
+    if not exe:
+        warnings.append(
+            'ruff is not installed, so the Python files were not checked.\n'
+            '    Install: python -m pip install -r requirements-dev.txt'
+        )
+        return
+    want, have = pinned(root, 'ruff'), version_of(exe)
+    if want and have and want != have:
+        warnings.append(f'ruff {have} found, requirements-dev.txt pins {want}; the result may differ.')
+    bad = [
+        f
+        for f in files
+        if not run_on(
+            [exe, 'format', '--check', '--force-exclude', '--quiet', '--stdin-filename', f, '-'],
+            staged_text(root, f),
+            root,
+        )
+    ]
+    if bad:
+        problems.append(('Python', bad, 'ruff format ' + ' '.join(bad)))
+
+
+def check_c(root, files, problems, warnings):
+    exe = find_tool('clang-format', root)
+    if not exe:
+        warnings.append(
+            'clang-format is not installed, so the C and C++ files were not checked.\n'
+            '    Install: python -m pip install -r requirements-dev.txt'
+        )
+        return
+    want, have = pinned(root, 'clang-format'), version_of(exe)
+    if want and have and want != have:
+        warnings.append(f'clang-format {have} found, requirements-dev.txt pins {want}; the result may differ.')
+    bad = [
+        f
+        for f in files
+        if not run_on([exe, '--dry-run', '-Werror', '--assume-filename=' + f], staged_text(root, f), root)
+    ]
+    if bad:
+        problems.append(('C and C++', bad, 'clang-format -i ' + ' '.join(bad)))
+
+
+def check_format_copy(root, problems, warnings):
+    """sharplib and crxfast carry a copy of imgcore's .clang-format; it must not drift"""
+    if os.path.basename(root) == 'imgcore' or not os.path.exists(os.path.join(root, '.clang-format')):
+        return
+    canon = os.environ.get('IMGCORE_DIR') or os.path.join(os.path.dirname(root), 'imgcore')
+    ref = os.path.join(canon, '.clang-format')
+    if not os.path.exists(ref):
+        warnings.append(
+            f'{ref} not found, so .clang-format was not compared with the canonical copy '
+            '(set IMGCORE_DIR to the imgcore checkout).'
+        )
+        return
+    with open(ref, 'rb') as a, open(os.path.join(root, '.clang-format'), 'rb') as b:
+        if a.read() != b.read():
+            problems.append(('.clang-format', ['.clang-format'], f'cp {ref} .clang-format'))
+
+
+def main():
+    root = repo_root()
+    files = staged_files(root)
+    py = [f for f in files if f.endswith(PY_EXT)]
+    cc = [f for f in files if f.endswith(C_EXT)]
+    problems, warnings = [], []
+    if py:
+        check_python(root, py, problems, warnings)
+    if cc:
+        check_c(root, cc, problems, warnings)
+    check_format_copy(root, problems, warnings)
+    for w in warnings:
+        print('pre-commit: warning: ' + w, file=sys.stderr)
+    if not problems:
+        return 0
+    print('pre-commit: these staged files are not formatted. Commit blocked.', file=sys.stderr)
+    for kind, bad, fix in problems:
+        print(f'\n{kind}: {len(bad)} file(s)', file=sys.stderr)
+        for f in bad:
+            print('    ' + f, file=sys.stderr)
+        print('  Fix:  ' + fix, file=sys.stderr)
+    print(
+        '\nThen stage the files again (git add <files>) and commit. To skip the check once: git commit --no-verify',
+        file=sys.stderr,
+    )
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

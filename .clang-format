@@ -1,0 +1,33 @@
+# Style of the C and C++ in this repository: 4-space indent, function braces on their own line,
+# other braces attached, 120 columns. Run: clang-format -i <files>   (see CONTRIBUTING.md, "Code style")
+BasedOnStyle: LLVM
+Language: Cpp
+IndentWidth: 4
+ColumnLimit: 120
+UseTab: Never
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterFunction: true
+  AfterClass: false
+  AfterStruct: false
+  AfterEnum: false
+  AfterNamespace: false
+  AfterControlStatement: Never
+  BeforeElse: false
+  SplitEmptyFunction: false
+AllowShortFunctionsOnASingleLine: All
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLoopsOnASingleLine: true
+AllowShortBlocksOnASingleLine: Always
+SortIncludes: Never
+ReflowComments: false
+PointerAlignment: Right
+AlignAfterOpenBracket: Align
+AlignTrailingComments:
+  Kind: Leave
+IndentPPDirectives: None
+MaxEmptyLinesToKeep: 2
+Cpp11BracedListStyle: true
+AllowShortLambdasOnASingleLine: All
+AllowShortEnumsOnASingleLine: true
+AllowShortCaseLabelsOnASingleLine: true
