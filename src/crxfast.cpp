@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -140,6 +141,7 @@ static int64_t crx_pread(crx_fd fd, void *buf, size_t n, int64_t off)
   }
   return (int64_t)done;
 }
+static void crx_willneed(crx_fd, int64_t, int64_t) {}
 #else
 typedef int crx_fd;
 static const crx_fd CRX_BADFD = -1;
@@ -157,12 +159,28 @@ static int64_t crx_pread(crx_fd fd, void *buf, size_t n, int64_t off)
   }
   return (int64_t)done;
 }
+/* Asks the kernel to start reading [off, off + n) into the page cache without waiting for it. */
+static void crx_willneed(crx_fd fd, int64_t off, int64_t n)
+{
+#if defined(POSIX_FADV_WILLNEED)
+  (void)posix_fadvise(fd, (off_t)off, (off_t)n, POSIX_FADV_WILLNEED);
+#elif defined(F_RDADVISE)
+  struct radvisory ra;
+  ra.ra_offset = (off_t)off;
+  ra.ra_count = (int)_min(n, (int64_t)0x7fffffff);
+  (void)fcntl(fd, F_RDADVISE, &ra);
+#else
+  (void)fd, (void)off, (void)n;
+#endif
+}
 #endif
 
 /* ------------------------------------------------------------------ bitstream */
-/* Worst-case bits one subband line can consume: 4240 columns * (41 zeros + 1 + 21) bits < 34 KB,
- * plus run-mode overhead. 96 KiB keeps a comfortable margin. */
-static const size_t LINE_MARGIN_BYTES = 96 * 1024;
+/* Bytes that must be buffered ahead of the bit position before a line is decoded. A symbol takes
+ * at most 64 bits (41 zeros + 1 + 21, or z + 1 + k with z <= 40 and k <= 15, plus a run flag),
+ * and a run takes fewer bits than the columns it covers, so one line of w columns needs at most
+ * 8 * w bytes; the slack covers the per-line run tail. */
+static size_t lineMarginBytes(uint32_t width) { return (size_t)width * 8 + 4096; }
 static const size_t PAD_BYTES = 64;       /* zero bytes after the buffered data (reads run up to ~40 past it) */
 static const size_t SLOW_LIMIT_BYTES = 32; /* slow symbol paths stop this far past the buffered data */
 static const size_t CHUNK_BYTES = 512 * 1024;
@@ -175,20 +193,27 @@ struct Br
   uint64_t bitpos;   /* bit position in buf */
   int64_t next_off;  /* next file offset to read */
   int64_t remaining; /* bytes of this stream not yet read */
+  size_t margin;     /* bytes kept buffered ahead of the bit position (lineMarginBytes) */
+  size_t first;      /* size of the first read; 0 once it is done */
   crx_fd fd;
   int error;
 };
 
-static int br_init(Br *br, crx_fd fd, int64_t off, int64_t size, size_t first_chunk)
+/* first_chunk: bytes of the first read (the expected share of the stream, see setupPlane);
+ * later refills read up to CHUNK_BYTES */
+static int br_init(Br *br, crx_fd fd, int64_t off, int64_t size, size_t first_chunk, size_t margin)
 {
   memset(br, 0, sizeof(*br));
   br->fd = fd;
   br->next_off = off;
   br->remaining = size;
-  size_t cap = first_chunk;
-  if (cap < CHUNK_BYTES) cap = CHUNK_BYTES;
+  br->margin = margin;
+  if (first_chunk < 2 * margin) first_chunk = 2 * margin;
+  if ((int64_t)first_chunk > size) first_chunk = (size_t)size;
+  br->first = first_chunk;
+  size_t cap = first_chunk > CHUNK_BYTES ? first_chunk : CHUNK_BYTES;
   if ((int64_t)cap > size) cap = (size_t)size;
-  cap += LINE_MARGIN_BYTES;
+  cap += margin;
   br->cap = cap;
   br->buf = (uint8_t *)malloc(cap + PAD_BYTES);
   if (!br->buf) return -1;
@@ -202,7 +227,7 @@ static void br_free(Br *br)
   br->buf = 0;
 }
 
-/* Make sure at least LINE_MARGIN_BYTES are buffered ahead of the bit position (or the stream is
+/* Make sure at least br->margin bytes are buffered ahead of the bit position (or the stream is
  * exhausted). Called once per line. */
 static CRX_NOINLINE int br_refill(Br *br)
 {
@@ -213,7 +238,13 @@ static CRX_NOINLINE int br_refill(Br *br)
   br->filled = keep;
   br->bitpos &= 7;
   size_t want = br->cap - keep;
-  if (want > CHUNK_BYTES && keep) want = _min(want, _min(CHUNK_BYTES, br->cap - keep));
+  if (br->first)
+  {
+    if (want > br->first) want = br->first;
+    br->first = 0;
+  }
+  else if (want > CHUNK_BYTES)
+    want = CHUNK_BYTES;
   if ((int64_t)want > br->remaining) want = (size_t)br->remaining;
   if (want)
   {
@@ -230,7 +261,7 @@ static CRX_NOINLINE int br_refill(Br *br)
 
 static CRX_INLINE int br_ensure(Br *br)
 {
-  if (LIKELY((br->filled << 3) - br->bitpos >= LINE_MARGIN_BYTES * 8 || br->remaining == 0)) return 0;
+  if (LIKELY((br->filled << 3) - br->bitpos >= br->margin * 8 || br->remaining == 0)) return 0;
   return br_refill(br);
 }
 
@@ -465,7 +496,9 @@ static CRX_INLINE void decodeSymbolL1(BandParam *param, const uint8_t *buf, uint
   param->lineBuf1[1] += -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1);
   if (notEOL)
   {
-    int32_t nextDelta = (param->lineBuf0[2] - param->lineBuf0[1]) << 1;
+    /* unsigned arithmetic: the difference is often negative, and shifting a negative value left is
+     * undefined before C++20 (the result is the same two's complement value) */
+    int32_t nextDelta = (int32_t)(((uint32_t)param->lineBuf0[2] - (uint32_t)param->lineBuf0[1]) << 1);
     bitCode = (bitCode + _abs(nextDelta)) >> 1;
     ++param->lineBuf0;
   }
@@ -2184,6 +2217,7 @@ struct crxfast_handle
 {
   crx_fd fd;
   std::string path;
+  std::string model; /* LibRaw idata.model, for the CTMD calls */
   crxfast_info info;
   ImageDesc img;
   int64_t data_offset, data_size;
@@ -2307,7 +2341,7 @@ static int paramInit(BandParam *param, crx_fd fd, int64_t off, int64_t size, uin
   param->supportsPartial = supportsPartial;
   param->sParam = param->kParam = 0;
   param->lineBuf0 = param->lineBuf1 = param->lineBuf2 = 0;
-  if (br_init(&param->br, fd, off, size, firstChunk)) return -1;
+  if (br_init(&param->br, fd, off, size, firstChunk, lineMarginBytes(subbandWidth))) return -1;
   return 0;
 }
 
@@ -2377,13 +2411,19 @@ static int setupPlane(PlaneJob *J)
       ps += sizeof(int32_t) * (2 * d.width + 4);
       int32_t *nonProgr = supportsPartial ? 0 : (int32_t *)ps;
       ps += sizeof(int32_t) * d.width;
-      /* first read: the share of the stream we expect to need for the row window, plus slack */
+      /* first read: the share of the stream we expect to need for the row window (the coded size
+       * of a row varies by a few percent around the mean), plus the line margin; a short estimate
+       * only costs another refill */
       int need = bandRowsNeeded(img, b, J->re, d.height);
-      size_t first = (size_t)((double)d.dataSize * (need + 1) / (d.height ? d.height : 1) * 1.05) + 64 * 1024;
+      size_t first = (size_t)((double)d.dataSize * (need + 1) / (d.height ? d.height : 1) * 1.04) +
+                     lineMarginBytes(d.width) + 16 * 1024;
       if (paramInit(param, h->fd, sb.mdatOffset, d.dataSize, d.width, d.height, supportsPartial, roundedBitsMask, first,
                     paramData, nonProgr))
         return -1;
       sb.bandParam = param;
+      /* start the read of every band now: the planes and bands are decoded one after the other,
+       * so the reads of the later ones overlap the decoding of the earlier ones */
+      crx_willneed(h->fd, sb.mdatOffset, (int64_t)param->br.first);
     }
   }
 
@@ -2562,10 +2602,329 @@ struct Task
 
 } // namespace
 
+/* ------------------------------------------------------------------ CTMD CameraInfo (R5 Mark II) */
+namespace {
+
+/* Byte-order independent loads: they never assume the host's endianness or alignment. */
+static CRX_INLINE uint32_t rd16(const uint8_t *p, bool be)
+{
+  return be ? ((uint32_t)p[0] << 8 | p[1]) : ((uint32_t)p[1] << 8 | p[0]);
+}
+static CRX_INLINE uint32_t rd32(const uint8_t *p, bool be)
+{
+  return be ? ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3])
+            : ((uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0]);
+}
+
+const int64_t CTMD_MOOV_MAX = 16 << 20; /* a moov box above this is not a CR3 header */
+const int CTMD_FIRST_READ = 12288;      /* bytes of the CTMD sample read first (the record list up to the IFD) */
+const int CTMD_IFD_MAX = 4096;          /* IFD entries read at most */
+const uint32_t CAMINFO_MIN = 0x1123;    /* smallest block that holds every field used (exiftool CameraInfoR5m2) */
+const uint32_t CAMINFO_MAX = 65536;
+
+/* One box inside a buffer: where its data starts and ends, and its 4-character type. */
+struct Box
+{
+  size_t data, end;
+  uint32_t type;
+};
+
+const uint32_t FOURCC_moov = 0x6d6f6f76, FOURCC_trak = 0x7472616b, FOURCC_mdia = 0x6d646961, FOURCC_minf = 0x6d696e66,
+               FOURCC_stbl = 0x7374626c, FOURCC_stsd = 0x73747364, FOURCC_stsz = 0x7374737a, FOURCC_co64 = 0x636f3634,
+               FOURCC_stco = 0x7374636f, FOURCC_CTMD = 0x43544d44;
+
+/* Reads the box header at buf[pos] (32-bit or 64-bit size; size 0 means up to limit). False when the box does not fit
+ * in buf[pos, limit). */
+static bool box_at(const uint8_t *buf, size_t pos, size_t limit, Box *b)
+{
+  if (pos > limit || limit - pos < 8) return false;
+  uint64_t size = rd32(buf + pos, true);
+  size_t hdr = 8;
+  if (size == 1)
+  {
+    if (limit - pos < 16) return false;
+    size = ((uint64_t)rd32(buf + pos + 8, true) << 32) | rd32(buf + pos + 12, true);
+    hdr = 16;
+  }
+  else if (size == 0)
+    size = limit - pos;
+  if (size < hdr || size > limit - pos) return false;
+  b->type = rd32(buf + pos + 4, true);
+  b->data = pos + hdr;
+  b->end = pos + (size_t)size;
+  return true;
+}
+
+/* First child of type `type` in the container buf[from, to), or false. */
+static bool find_child(const uint8_t *buf, size_t from, size_t to, uint32_t type, Box *out)
+{
+  for (size_t pos = from; pos < to;)
+  {
+    Box b;
+    if (!box_at(buf, pos, to, &b)) return false;
+    if (b.type == type)
+    {
+      *out = b;
+      return true;
+    }
+    pos = b.end;
+  }
+  return false;
+}
+
+/* File offset and size of the first sample of the CTMD track, from the data of the moov box buf[0, n). The track is
+ * the first trak whose stsd has a CTMD entry; its sample table gives the chunk offset (co64 or stco) and the size
+ * (stsz). */
+static bool ctmd_sample(const uint8_t *buf, size_t n, int64_t *off, int64_t *size)
+{
+  for (size_t pos = 0; pos < n;)
+  {
+    Box trak;
+    if (!find_child(buf, pos, n, FOURCC_trak, &trak)) return false;
+    pos = trak.end;
+    Box mdia, minf, stbl, stsd, stsz, co;
+    if (!find_child(buf, trak.data, trak.end, FOURCC_mdia, &mdia) ||
+        !find_child(buf, mdia.data, mdia.end, FOURCC_minf, &minf) ||
+        !find_child(buf, minf.data, minf.end, FOURCC_stbl, &stbl) ||
+        !find_child(buf, stbl.data, stbl.end, FOURCC_stsd, &stsd))
+      continue;
+    /* stsd: version/flags 4, entry count 4, then the first entry: size 4, type 4 */
+    if (stsd.end - stsd.data < 16 || rd32(buf + stsd.data + 12, true) != FOURCC_CTMD) continue;
+    if (!find_child(buf, stbl.data, stbl.end, FOURCC_stsz, &stsz) || stsz.end - stsz.data < 12) continue;
+    /* stsz: version/flags 4, uniform size 4, count 4, then one size per sample */
+    uint32_t sz = rd32(buf + stsz.data + 4, true);
+    if (!sz && stsz.end - stsz.data >= 16) sz = rd32(buf + stsz.data + 12, true);
+    if (!sz) continue;
+    /* co64 / stco: version/flags 4, count 4, then the first offset */
+    if (find_child(buf, stbl.data, stbl.end, FOURCC_co64, &co))
+    {
+      if (co.end - co.data < 16) continue;
+      uint64_t o = ((uint64_t)rd32(buf + co.data + 8, true) << 32) | rd32(buf + co.data + 12, true);
+      if (o >= (1ull << 62)) continue;
+      *off = (int64_t)o;
+    }
+    else if (find_child(buf, stbl.data, stbl.end, FOURCC_stco, &co))
+    {
+      if (co.end - co.data < 12) continue;
+      *off = rd32(buf + co.data + 8, true);
+    }
+    else
+      continue;
+    *size = sz;
+    return true;
+  }
+  return false;
+}
+
+/* The data of the moov box of the file, read whole. 0, CRXFAST_META_NA when absent or too large, -2 on a read error. */
+static int read_moov(crx_fd fd, std::vector<uint8_t> &moov)
+{
+  int64_t pos = 0;
+  for (int i = 0; i < 32; i++) /* ftyp, moov, ... the moov box is one of the first top-level boxes */
+  {
+    uint8_t hd[16];
+    int64_t got = crx_pread(fd, hd, 16, pos);
+    if (got < 0) return -2;
+    if (got < 8) return CRXFAST_META_NA;
+    uint64_t size = rd32(hd, true);
+    uint32_t type = rd32(hd + 4, true);
+    uint64_t hdr = 8;
+    if (size == 1)
+    {
+      if (got < 16) return CRXFAST_META_NA;
+      size = ((uint64_t)rd32(hd + 8, true) << 32) | rd32(hd + 12, true);
+      hdr = 16;
+    }
+    if (size < hdr || size >= (1ull << 62)) return CRXFAST_META_NA; /* size 0 (to the end of the file) ends the scan */
+    if (type == FOURCC_moov)
+    {
+      if (size - hdr > (uint64_t)CTMD_MOOV_MAX) return CRXFAST_META_NA;
+      moov.assign((size_t)(size - hdr), 0);
+      if (moov.empty()) return CRXFAST_META_NA;
+      got = crx_pread(fd, moov.data(), moov.size(), pos + (int64_t)hdr);
+      if (got < 0) return -2;
+      return (size_t)got == moov.size() ? 0 : CRXFAST_META_NA;
+    }
+    pos += (int64_t)size;
+  }
+  return CRXFAST_META_NA;
+}
+
+/* Reads sample bytes [a, a + n), relative to the sample at file offset off, into out: from the first read d when they
+ * lie inside it, else from the file. 0, CRXFAST_META_NA when short or out of range, -2 on a read error. */
+static int ctmd_get(crx_fd fd, int64_t off, const std::vector<uint8_t> &d, int64_t a, int64_t n, std::vector<uint8_t> &out)
+{
+  if (a < 0 || n < 0 || a > ((int64_t)1 << 40) || n > (int64_t)CAMINFO_MAX) return CRXFAST_META_NA;
+  out.assign((size_t)n, 0);
+  if (a + n <= (int64_t)d.size())
+  {
+    if (n) memcpy(out.data(), d.data() + a, (size_t)n);
+    return 0;
+  }
+  int64_t got = crx_pread(fd, out.data(), (size_t)n, off + a);
+  if (got < 0) return -2;
+  return got == n ? 0 : CRXFAST_META_NA;
+}
+
+/* The CameraInfo block of the file behind fd, and its TIFF byte order. 0, CRXFAST_META_NA or -2. */
+static int read_camera_info(crx_fd fd, std::vector<uint8_t> &ci, bool *be)
+{
+  std::vector<uint8_t> moov;
+  int rc = read_moov(fd, moov);
+  if (rc) return rc;
+  int64_t off, size;
+  if (!ctmd_sample(moov.data(), moov.size(), &off, &size) || size < 32) return CRXFAST_META_NA;
+  std::vector<uint8_t> d((size_t)_min(size, (int64_t)CTMD_FIRST_READ));
+  int64_t got = crx_pread(fd, d.data(), d.size(), off);
+  if (got < 0) return -2;
+  d.resize((size_t)got);
+  /* the record list: a 12-byte little-endian header (u32 size, u16 type, 6 bytes); find the type-8 record */
+  int64_t pos = 0, rs = 0;
+  bool found = false;
+  while (pos + 12 <= (int64_t)d.size())
+  {
+    rs = rd32(d.data() + pos, false);
+    uint32_t rt = rd16(d.data() + pos + 4, false);
+    if (rs < 12 || pos + rs > size) return CRXFAST_META_NA;
+    if (rt == 8)
+    {
+      found = true;
+      break;
+    }
+    pos += rs;
+  }
+  if (!found) return CRXFAST_META_NA;
+  int64_t t = pos + 20; /* the TIFF header follows 8 bytes after the record header */
+  std::vector<uint8_t> hd, cnt, ent;
+  if ((rc = ctmd_get(fd, off, d, t, 8, hd))) return rc;
+  if (hd[0] == 'I' && hd[1] == 'I')
+    *be = false;
+  else if (hd[0] == 'M' && hd[1] == 'M')
+    *be = true;
+  else
+    return CRXFAST_META_NA;
+  int64_t ifd = t + rd32(hd.data() + 4, *be);
+  if ((rc = ctmd_get(fd, off, d, ifd, 2, cnt))) return rc;
+  int64_t n = _min((int64_t)rd16(cnt.data(), *be), (int64_t)CTMD_IFD_MAX);
+  if ((rc = ctmd_get(fd, off, d, ifd + 2, 12 * n, ent))) return rc;
+  for (int64_t k = 0; k < n; k++)
+  {
+    const uint8_t *e = ent.data() + 12 * k;
+    if (rd16(e, *be) != 0x000D) continue;
+    uint32_t typ = rd16(e + 2, *be), count = rd32(e + 4, *be);
+    int64_t val = rd32(e + 8, *be);
+    if (typ != 7 || count < CAMINFO_MIN || count > CAMINFO_MAX || t + val + (int64_t)count > pos + rs)
+      return CRXFAST_META_NA;
+    return ctmd_get(fd, off, d, t + val, count, ci);
+  }
+  return CRXFAST_META_NA;
+}
+
+/* Decodes a CameraInfo block (at least CAMINFO_MIN bytes, which covers every offset below) of byte order be. */
+static void parse_meta(const uint8_t *ci, bool be, crxfast_r5m2_meta *m)
+{
+  memset(m, 0, sizeof(*m));
+  uint32_t v;
+  if ((v = rd32(ci + 0x084B, be)))
+  {
+    m->power_on_time = v;
+    m->valid |= CRXFAST_R5M2_POWER_ON_TIME;
+  }
+  if ((v = rd32(ci + 0x084F, be)))
+  {
+    m->capture_time = v;
+    m->valid |= CRXFAST_R5M2_CAPTURE_TIME;
+  }
+  if ((v = rd16(ci + 0x0861, be)))
+  {
+    m->format_file_number = (uint16_t)v;
+    m->valid |= CRXFAST_R5M2_FORMAT_FILE_NUMBER;
+  }
+  if ((v = rd16(ci + 0x0865, be)))
+  {
+    m->power_on_file_number = (uint16_t)v;
+    m->valid |= CRXFAST_R5M2_POWER_ON_FILE_NUMBER;
+  }
+  if ((v = rd16(ci + 0x0869, be)))
+  {
+    m->wake_file_number = (uint16_t)v;
+    m->valid |= CRXFAST_R5M2_WAKE_FILE_NUMBER;
+  }
+  m->power_on_directory_number = (uint16_t)rd16(ci + 0x0867, be);
+  m->burst_shot_number = rd32(ci + 0x0F70, true);
+  m->image_stabilization_mode = (int32_t)ci[0x1122] - (ci[0x1122] > 127 ? 256 : 0);
+  m->valid |= CRXFAST_R5M2_POWER_ON_DIRECTORY_NUMBER | CRXFAST_R5M2_BURST_SHOT_NUMBER | CRXFAST_R5M2_IMAGE_STABILIZATION_MODE;
+  const uint8_t *r = ci + 2; /* the newest AF tracking record, 168 bytes */
+  if (r[0] == 0x15 && r[1] == 0 && r[0x57] == 0 && r[0x78] == 0)
+  {
+    m->af_sampling_rate = r[0x1A];
+    m->af_detected_subject = r[0x8B];
+    m->af_tracking_target = r[0x8F] & 0x0F;
+    m->af_detected_parts = (uint8_t)((rd16(r + 0x92, be) & 0x7C) >> 2);
+    for (int i = 0; i < 4; i++) m->af_tracking_area[i] = (uint16_t)rd16(r + 0x94 + 2 * i, be);
+    m->af_eye_used = r[0x9D] & 0x03;
+    m->valid |= CRXFAST_R5M2_AF_TRACKING;
+  }
+}
+
+/* The model ends in "EOS R5m2" (the maker-note name) or "EOS R5 Mark II" (LibRaw's name), as a whole word. */
+static bool model_ends_with(const std::string &model, const char *tail)
+{
+  size_t n = strlen(tail);
+  if (model.size() < n || model.compare(model.size() - n, n, tail) != 0) return false;
+  return model.size() == n || !isalnum((unsigned char)model[model.size() - n - 1]);
+}
+static bool is_r5m2_model(const std::string &model)
+{
+  return model_ends_with(model, "EOS R5m2") || model_ends_with(model, "EOS R5 Mark II");
+}
+
+static int block_of_fd(crx_fd fd, uint8_t *buf, int cap, int *big_endian)
+{
+  std::vector<uint8_t> ci;
+  bool be = false;
+  int rc = read_camera_info(fd, ci, &be);
+  if (rc) return rc;
+  if (big_endian) *big_endian = be ? 1 : 0;
+  if (buf && cap > 0) memcpy(buf, ci.data(), _min(ci.size(), (size_t)cap));
+  return (int)ci.size();
+}
+
+static int meta_of_fd(crx_fd fd, crxfast_r5m2_meta *meta)
+{
+  std::vector<uint8_t> ci;
+  bool be = false;
+  int rc = read_camera_info(fd, ci, &be);
+  if (rc) return rc;
+  parse_meta(ci.data(), be, meta);
+  return 0;
+}
+
+/* Runs fn(fd, ...) on a file opened by path (the path forms of the exports). */
+template <class F> static int with_path(const char *path, F fn)
+{
+  if (!path)
+  {
+    set_err("null path");
+    return -1;
+  }
+  crx_fd fd = crx_fopen(path);
+  if (fd == CRX_BADFD)
+  {
+    set_err("cannot open file for reading");
+    return -2;
+  }
+  int rc = fn(fd);
+  crx_fclose(fd);
+  return rc;
+}
+
+} // namespace
+
 /* ------------------------------------------------------------------ public API */
 extern "C" {
 
-CRXFAST_API const char *crxfast_version(void) { return "crxfast 0.1.0"; }
+CRXFAST_API const char *crxfast_version(void) { return "crxfast 0.2.0"; }
 
 CRXFAST_API int crxfast_abi_version(void) { return CRXFAST_ABI_VERSION; }
 
@@ -2592,6 +2951,54 @@ CRXFAST_API const char *crxfast_isa(void)
 #endif
 }
 
+CRXFAST_API int crxfast_get_camera_info(const crxfast_handle *h, uint8_t *buf, int cap, int *big_endian)
+{
+  if (!h || (cap > 0 && !buf))
+  {
+    set_err("invalid argument");
+    return -1;
+  }
+  if (!is_r5m2_model(h->model)) return CRXFAST_META_NA;
+  int rc = block_of_fd(h->fd, buf, cap, big_endian);
+  if (rc < 0) set_err("read error in the CTMD track");
+  return rc;
+}
+
+CRXFAST_API int crxfast_get_r5m2_meta(const crxfast_handle *h, crxfast_r5m2_meta *meta)
+{
+  if (!h || !meta)
+  {
+    set_err("invalid argument");
+    return -1;
+  }
+  if (!is_r5m2_model(h->model)) return CRXFAST_META_NA;
+  int rc = meta_of_fd(h->fd, meta);
+  if (rc < 0) set_err("read error in the CTMD track");
+  return rc;
+}
+
+CRXFAST_API int crxfast_r5m2_meta_size(void) { return (int)sizeof(crxfast_r5m2_meta); }
+
+CRXFAST_API int crxfast_camera_info_path(const char *path, uint8_t *buf, int cap, int *big_endian)
+{
+  if (cap > 0 && !buf)
+  {
+    set_err("invalid argument");
+    return -1;
+  }
+  return with_path(path, [&](crx_fd fd) { return block_of_fd(fd, buf, cap, big_endian); });
+}
+
+CRXFAST_API int crxfast_r5m2_meta_path(const char *path, crxfast_r5m2_meta *meta)
+{
+  if (!meta)
+  {
+    set_err("invalid argument");
+    return -1;
+  }
+  return with_path(path, [&](crx_fd fd) { return meta_of_fd(fd, meta); });
+}
+
 CRXFAST_API const char *crxfast_last_error(void) { return g_err.c_str(); }
 
 CRXFAST_API crxfast_handle *crxfast_open(const char *path)
@@ -2615,6 +3022,7 @@ CRXFAST_API crxfast_handle *crxfast_open(const char *path)
       delete h;
       return 0;
     }
+    h->model = lr.imgdata.idata.model;
   }
   h->fd = crx_fopen(path);
   if (h->fd == CRX_BADFD)

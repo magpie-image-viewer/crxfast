@@ -1,4 +1,4 @@
-# R5 Mark II: burst shot number and power-on time (not implemented)
+# R5 Mark II: burst shot number and power-on time (implemented in 0.2.0, see r5m2-ctmd-meta.md)
 
 Two per-frame fields the Magpie viewer could use, for example to group a burst and show
 "frame 12 of the burst" without relying on file numbers or capture-time gaps. Neither is

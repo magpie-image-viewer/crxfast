@@ -14,9 +14,9 @@
 #                   gives a portable build for the compiler's default target; znver5, znver4,
 #                   x86-64-v3 and so on select a specific CPU. With MSVC the value is passed as
 #                   /arch: (AVX2, AVX512), and nothing is passed by default.
-#   CRXFAST_TOOLS   build crxbench (default ON)
+#   CRXFAST_TOOLS   build crxbench and crxmeta (default ON)
 cmake_minimum_required(VERSION 3.16)
-project(crxfast VERSION 0.1.0 LANGUAGES C CXX)
+project(crxfast VERSION 0.2.0 LANGUAGES C CXX)
 
 if(POLICY CMP0135)
   cmake_policy(SET CMP0135 NEW)
@@ -32,7 +32,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
-option(CRXFAST_TOOLS "Build the crxbench verification and benchmark tool" ON)
+option(CRXFAST_TOOLS "Build the crxbench and crxmeta tools" ON)
 set(LIBRAW_DIR "" CACHE PATH "LibRaw source tree to use instead of downloading a release")
 set(CRXFAST_LIBRAW_VERSION "0.22.1" CACHE STRING "LibRaw release fetched when LIBRAW_DIR is not set")
 set(CRXFAST_LIBRAW_SHA256 "e676248284075605aa2697a66eeed7dc258820bd1d4988c724d29edffd726726"
@@ -131,5 +131,12 @@ if(CRXFAST_TOOLS)
     target_compile_options(crxbench PRIVATE /O2 /EHsc)
   else()
     target_compile_options(crxbench PRIVATE -O2)
+  endif()
+  add_executable(crxmeta tools/crxmeta.cpp)
+  target_link_libraries(crxmeta PRIVATE crxfast)
+  if(MSVC)
+    target_compile_options(crxmeta PRIVATE /O2 /EHsc)
+  else()
+    target_compile_options(crxmeta PRIVATE -O2)
   endif()
 endif()

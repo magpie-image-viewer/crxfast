@@ -19,6 +19,13 @@ import numpy as np
 
 ABI_VERSION = 1
 
+# bits of Meta.valid (CRXFAST_R5M2_* in crxfast.h)
+META_BITS = {
+    'power_on_time': 0x001, 'capture_time': 0x002, 'format_file_number': 0x004, 'power_on_file_number': 0x008,
+    'wake_file_number': 0x010, 'power_on_directory_number': 0x020, 'burst_shot_number': 0x040,
+    'image_stabilization_mode': 0x080, 'af_tracking': 0x100,
+}
+
 
 class Info(C.Structure):
     """Mirror of crxfast_info in crxfast.h (field order and types must match)."""
@@ -32,6 +39,19 @@ class Info(C.Structure):
         ('cam_xyz', (C.c_float * 3) * 4), ('levels', C.c_int), ('nplanes', C.c_int), ('iso', C.c_int),
         ('shutter', C.c_float), ('aperture', C.c_float), ('focal_len', C.c_float),
         ('cr3_version', C.c_int), ('enc_type', C.c_int), ('tiles_x', C.c_int), ('tiles_y', C.c_int),
+    ]
+
+
+class Meta(C.Structure):
+    """Mirror of crxfast_r5m2_meta in crxfast.h (field order and types must match)."""
+    _fields_ = [
+        ('valid', C.c_uint32), ('power_on_time', C.c_uint32), ('capture_time', C.c_uint32),
+        ('burst_shot_number', C.c_uint32), ('image_stabilization_mode', C.c_int32),
+        ('format_file_number', C.c_uint16), ('power_on_directory_number', C.c_uint16),
+        ('power_on_file_number', C.c_uint16), ('wake_file_number', C.c_uint16),
+        ('af_tracking_area', C.c_uint16 * 4), ('af_sampling_rate', C.c_uint8), ('af_detected_subject', C.c_uint8),
+        ('af_tracking_target', C.c_uint8), ('af_detected_parts', C.c_uint8), ('af_eye_used', C.c_uint8),
+        ('reserved', C.c_uint8 * 3),
     ]
 
 
@@ -75,6 +95,16 @@ def load(path=None):
     lib.crxfast_last_rows.argtypes = [C.c_void_p, C.POINTER(C.c_int), C.POINTER(C.c_int)]
     lib.crxfast_last_rows.restype = None
     lib.crxfast_last_error.restype = C.c_char_p
+    # R5 Mark II metadata (crxfast 0.2.0 and newer); absent in older builds of the same ABI
+    if hasattr(lib, 'crxfast_r5m2_meta_path'):
+        lib.crxfast_r5m2_meta_size.restype = C.c_int
+        if lib.crxfast_r5m2_meta_size() != C.sizeof(Meta):
+            raise OSError('%s: r5m2 meta size %d, this binding expects %d'
+                          % (path, lib.crxfast_r5m2_meta_size(), C.sizeof(Meta)))
+        lib.crxfast_get_camera_info.argtypes = [C.c_void_p, C.c_char_p, C.c_int, C.POINTER(C.c_int)]
+        lib.crxfast_get_r5m2_meta.argtypes = [C.c_void_p, C.POINTER(Meta)]
+        lib.crxfast_camera_info_path.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.POINTER(C.c_int)]
+        lib.crxfast_r5m2_meta_path.argtypes = [C.c_char_p, C.POINTER(Meta)]
     lib.crxfast_version.restype = C.c_char_p
     lib.crxfast_isa.restype = C.c_char_p
     return lib
@@ -128,6 +158,36 @@ def decode_full(lib, h, plane_mask=15, threads=1):
     if r:
         raise RuntimeError(_err(lib))
     return out
+
+
+def r5m2_meta(lib, path):
+    """CTMD CameraInfo fields of an R5 Mark II file, read by path (no LibRaw open, about 0.01 ms warm).
+    Returns a Meta, or None when the file is not an R5 Mark II / has no CameraInfo block; raises
+    OSError on a read error and AttributeError when the library is older than 0.2.0. Fields are valid
+    only where the matching META_BITS bit is set in .valid. The path form does not check the camera
+    model; the caller does."""
+    m = Meta()
+    r = lib.crxfast_r5m2_meta_path(_encode(path), C.byref(m))
+    if r == 1:
+        return None
+    if r:
+        raise OSError('%s: %s' % (path, _err(lib)))
+    return m
+
+
+def camera_info(lib, path):
+    """Raw CameraInfo block (4608 bytes on the R5 Mark II) and its byte order ('<' or '>') by path,
+    or None when not available."""
+    be = C.c_int(0)
+    n = lib.crxfast_camera_info_path(_encode(path), None, 0, C.byref(be))
+    if n == 1:
+        return None
+    if n < 0:
+        raise OSError('%s: %s' % (path, _err(lib)))
+    buf = C.create_string_buffer(n)
+    if lib.crxfast_camera_info_path(_encode(path), buf, n, C.byref(be)) != n:
+        raise OSError('%s: %s' % (path, _err(lib)))
+    return buf.raw, ('>' if be.value else '<')
 
 
 class Frame:
