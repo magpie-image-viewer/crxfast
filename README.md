@@ -81,6 +81,13 @@ const char *crxfast_version(void);
 const char *crxfast_isa(void);
 int  crxfast_abi_version(void);          /* CRXFAST_ABI_VERSION */
 int  crxfast_info_size(void);            /* sizeof(crxfast_info) */
+
+/* R5 Mark II CTMD CameraInfo (0.2.0 and newer); 0 ok, 1 not available, < 0 error */
+int  crxfast_get_camera_info(const crxfast_handle *h, uint8_t *buf, int cap, int *big_endian);
+int  crxfast_get_r5m2_meta(const crxfast_handle *h, crxfast_r5m2_meta *meta);
+int  crxfast_camera_info_path(const char *path, uint8_t *buf, int cap, int *big_endian);
+int  crxfast_r5m2_meta_path(const char *path, crxfast_r5m2_meta *meta);
+int  crxfast_r5m2_meta_size(void);       /* sizeof(crxfast_r5m2_meta) */
 ```
 
 - Coordinates are sensor coordinates (`raw_width` x `raw_height`, margins included) and must be
@@ -100,6 +107,18 @@ int  crxfast_info_size(void);            /* sizeof(crxfast_info) */
   Canon's NormalWhiteLevel. LibRaw computes its own black level from the optical-black area
   during `unpack()`, which crxfast does not run; see the header comment on `black`.
 
+- R5 Mark II metadata: `crxfast_get_r5m2_meta()` fills a struct of raw numbers (burst shot
+  number, power-on and capture time, file numbers, image stabilization mode, and the newest AF
+  tracking record) with a `valid` mask; `crxfast_get_camera_info()` copies the raw 4608-byte
+  CameraInfo block. Both are parsed on demand, so `crxfast_open()` is not slower. The handle
+  forms return 1 for files whose model is not the R5 Mark II. The `_path` forms read the file
+  directly with a few `pread` calls and no LibRaw open (about 0.01 ms warm against 3 ms for
+  `crxfast_open()`); they do not check the model, the caller does. The ABI version stays 1,
+  because no existing signature changed; `crxfast_version()` is `crxfast 0.2.0`. See
+  [notes/r5m2-ctmd-meta.md](notes/r5m2-ctmd-meta.md). Check `crxfast_r5m2_meta_size()` against
+  your struct, and probe the symbol, because a 0.1.0 build lacks it. `tools/crxmeta` prints the
+  fields of files.
+
 Python:
 
 ```python
@@ -111,7 +130,7 @@ with crxfast.Frame(lib, 'IMG_0001.CR3') as f:
     bayer = f.window(3936, 2422, 4142, 2628, threads=4)   # numpy uint16 (206, 206)
 ```
 
-`load()` checks `crxfast_abi_version()` and `crxfast_info_size()` against the binding.
+`load()` checks `crxfast_abi_version()` and `crxfast_info_size()` against the binding. `crxfast.r5m2_meta(lib, path)` and `crxfast.camera_info(lib, path)` wrap the metadata calls (`None` when not available).
 
 ## Verification
 
@@ -141,7 +160,7 @@ differences, 1 and 8 threads per frame) and matches stock LibRaw's full-frame un
 
 Measured on an AMD Zen 5 desktop, R5 Mark II files of 8480 x 5650 sensor pixels, a window around
 the AF point with a 32-pixel margin, files in the page cache. "Decode" excludes
-`crxfast_open()` (about 6 ms, mostly LibRaw's container parsing).
+`crxfast_open()` (about 3-6 ms, mostly LibRaw's container parsing).
 
 | Case | crxfast | LibRaw 0.22 (patched row window) |
 |---|---|---|
