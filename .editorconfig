@@ -1,0 +1,25 @@
+# EditorConfig: https://editorconfig.org. The formatters (ruff, clang-format) are the authority;
+# this file makes editors agree with them. See CONTRIBUTING.md, "Code style".
+root = true
+
+[*]
+charset = utf-8
+indent_style = space
+indent_size = 4
+
+[*.{py,c,h,cc,cpp,hpp,inl,sh,toml}]
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[{CMakeLists.txt,*.cmake}]
+indent_size = 4
+
+[*.{json,yml,yaml}]
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false
+
+[Makefile]
+indent_style = tab

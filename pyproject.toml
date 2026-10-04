@@ -1,0 +1,8 @@
+# Tool settings only; imgcore is built with CMake, not pip.
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+
+[tool.ruff.format]
+quote-style = "preserve"
+exclude = ["*.md"]  # docs hold illustrative snippets, not code to format

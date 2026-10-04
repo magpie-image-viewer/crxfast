@@ -1,0 +1,4 @@
+# Formatters for contributors (not needed to build or run imgcore). Install: python -m pip install -r requirements-dev.txt
+# Style rules: CONTRIBUTING.md, "Code style".
+ruff==0.16.10
+clang-format==22.1.8
