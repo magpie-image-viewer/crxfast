@@ -22,7 +22,8 @@
 #pragma once
  *  - output goes straight into a caller-supplied uint16 window buffer.
  */
-#include "crxfast.h"
+#include "crxfast/ctmd.h"
+#include "imgcore/imgcore.hpp"
 #include "libraw/libraw.h"
 
 #include <algorithm>
@@ -31,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -364,9 +366,6 @@ struct crxfast_handle {
 
 namespace crx {
 
-/* ---- error slot (api.cpp) */
-void set_err(const std::string &s);
-
 /* ---- per-decode plane state (plane.cpp) */
 struct PlaneJob {
     crxfast_handle *h;
@@ -431,21 +430,18 @@ int block_of_fd(crx_fd fd, uint8_t *buf, int cap, int *big_endian);
 bool is_r5m2_model(const std::string &model);
 int meta_of_fd(crx_fd fd, crxfast_r5m2_meta *meta);
 
-/* Runs fn(fd, ...) on a file opened by path (the path forms of the exports). */
-template <class F> static int with_path(const char *path, F fn)
+/* Runs fn(fd) on a file opened by path (the path forms of the exports); throws ic::error when the path is null
+ * (IC_E_ARG) or the file cannot be opened (IC_E_IO), and closes the file also when fn throws. */
+template <class F> static ic_status with_path(const char *path, F fn)
 {
-    if (!path) {
-        set_err("null path");
-        return -1;
-    }
+    if (!path) throw ic::error(IC_E_ARG, "null path");
     crx_fd fd = crx_fopen(path);
-    if (fd == CRX_BADFD) {
-        set_err("cannot open file for reading");
-        return -2;
-    }
-    int rc = fn(fd);
-    crx_fclose(fd);
-    return rc;
+    if (fd == CRX_BADFD) throw ic::error(IC_E_IO, "cannot open file for reading");
+    struct Closer {
+        crx_fd fd;
+        ~Closer() { crx_fclose(fd); }
+    } closer{fd};
+    return fn(fd);
 }
 
 

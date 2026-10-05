@@ -196,7 +196,7 @@ static CRX_INLINE void writeLine(crxfast_handle *h, int plane, int planeRow, int
     int i1 = (x1 - dx + 1) / 2 - imageCol;
     if (i1 > lineLength) i1 = lineLength;
     if (i1 <= i0) return;
-    uint16_t *row = out + (size_t)(sy - y0) * out_stride;
+    uint16_t *row = out + (ptrdiff_t)(sy - y0) * out_stride;
     if (img.encType == 1) {
         int32_t maxVal = 1 << (img.nBits - 1);
         int32_t minVal = -maxVal;

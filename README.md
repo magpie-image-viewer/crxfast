@@ -64,42 +64,47 @@ compiled by this build rather than linked as a prebuilt library.
 
 ## API
 
-See [include/crxfast.h](include/crxfast.h) for the full description.
+See [include/crxfast/crxfast.h](include/crxfast/crxfast.h) (and `crxfast/ctmd.h`) for the full
+description. ABI 2: every call returns an `ic_status` of [imgcore](https://github.com/magpie-image-viewer/imgcore)
+(`IC_OK` 0, `IC_E_ARG` -1, `IC_E_NOMEM` -2, `IC_E_IO` -4, `IC_E_FORMAT` -5, `IC_E_DECODE` -6, ...), images and
+boxes are `ic_image` and `ic_box`.
 
 ```c
-crxfast_handle *crxfast_open(const char *path);          /* NULL on failure */
-int  crxfast_get_info(const crxfast_handle *h, crxfast_info *info);
-int  crxfast_decode_window(crxfast_handle *h, int x0, int y0, int x1, int y1,
-                           int plane_mask, int threads, int guard,
-                           uint16_t *out, int out_stride);
-int  crxfast_decode_full(crxfast_handle *h, int plane_mask, int threads,
-                         uint16_t *out, int out_stride);
-void crxfast_last_rows(const crxfast_handle *h, int *rs, int *re);
+ic_status crxfast_open(const char *path, crxfast_handle **out);   /* *out is NULL on failure */
+ic_status crxfast_get_info(const crxfast_handle *h, crxfast_info *info);
+ic_status crxfast_decode_window(crxfast_handle *h, const ic_box *win, int32_t plane_mask,
+                                int32_t threads, int32_t guard, ic_image *out);   /* IC_U16 IC_CFA_RGGB */
+ic_status crxfast_decode_full(crxfast_handle *h, int32_t plane_mask, int32_t threads, ic_image *out);
+ic_status crxfast_last_rows(const crxfast_handle *h, int32_t *rs, int32_t *re);
 void crxfast_close(crxfast_handle *h);
-const char *crxfast_last_error(void);    /* per thread */
+const char *crxfast_last_error(void);    /* per thread, set by a failed call */
 const char *crxfast_version(void);
 const char *crxfast_isa(void);
-int  crxfast_abi_version(void);          /* CRXFAST_ABI_VERSION */
-int  crxfast_info_size(void);            /* sizeof(crxfast_info) */
+int32_t crxfast_abi_version(void);       /* CRXFAST_ABI_VERSION, 2 */
+size_t  crxfast_struct_size(int32_t id); /* CRXFAST_STRUCT_INFO, CRXFAST_STRUCT_R5M2_META */
 
-/* R5 Mark II CTMD CameraInfo (0.2.0 and newer); 0 ok, 1 not available, < 0 error */
-int  crxfast_get_camera_info(const crxfast_handle *h, uint8_t *buf, int cap, int *big_endian);
-int  crxfast_get_r5m2_meta(const crxfast_handle *h, crxfast_r5m2_meta *meta);
-int  crxfast_camera_info_path(const char *path, uint8_t *buf, int cap, int *big_endian);
-int  crxfast_r5m2_meta_path(const char *path, crxfast_r5m2_meta *meta);
-int  crxfast_r5m2_meta_size(void);       /* sizeof(crxfast_r5m2_meta) */
+/* R5 Mark II CTMD CameraInfo (crxfast/ctmd.h); IC_OK, CRXFAST_META_NA (1, no data) or < 0 */
+ic_status crxfast_get_camera_info(const crxfast_handle *h, uint8_t *buf, int32_t cap,
+                                  int32_t *length, int32_t *big_endian);
+ic_status crxfast_get_r5m2_meta(const crxfast_handle *h, crxfast_r5m2_meta *meta);
+ic_status crxfast_camera_info_path(const char *path, uint8_t *buf, int32_t cap,
+                                   int32_t *length, int32_t *big_endian);
+ic_status crxfast_r5m2_meta_path(const char *path, crxfast_r5m2_meta *meta);
 ```
 
 - Coordinates are sensor coordinates (`raw_width` x `raw_height`, margins included) and must be
   even. `cleft`, `ctop`, `cwidth`, `cheight` in `crxfast_info` give the visible image inside the
   sensor.
 - `plane_mask` bit p selects CRX plane p (0 = R, 1 = G1, 2 = G2, 3 = B for `cfa_layout` 0);
-  pixels of planes that are not selected are left untouched in `out`. Green only is mask 6.
+  pixels of planes that are not selected are left untouched in `out`. `out` is an `IC_U16`
+  `IC_CFA_RGGB` image at least as large as the window (window pixel (x0, y0) lands at (0, 0)); its stride
+  counts elements and may be negative. Green only is mask 6.
 - `guard` is the number of extra sensor rows decoded above and below the window; pass 0 for the
   default of 32. The default is what makes a window identical to the same pixels of a full-frame
   decode; smaller guards are not.
-- `threads` 0 or 1 decodes on the calling thread. For batches of frames, one frame per thread with
-  `threads` = 1 gives the best throughput; `threads` > 1 lowers the latency of a single frame.
+- `threads` 0 uses all cores (a shared pool of the library), 1 decodes on the calling thread. For batches of
+  frames, one frame per thread with `threads` = 1 gives the best throughput; more threads lower the
+  latency of a single frame.
 - A handle may be used by one thread at a time; different handles are independent.
 - `crxfast_info.canon_black` holds Canon's per-channel black levels (makernote
   ChannelBlackLevel) in LibRaw colour-index order R, G, B, G2; `maximum` is the coded range
@@ -113,10 +118,10 @@ int  crxfast_r5m2_meta_size(void);       /* sizeof(crxfast_r5m2_meta) */
   CameraInfo block. Both are parsed on demand, so `crxfast_open()` is not slower. The handle
   forms return 1 for files whose model is not the R5 Mark II. The `_path` forms read the file
   directly with a few `pread` calls and no LibRaw open (about 0.01 ms warm against 3 ms for
-  `crxfast_open()`); they do not check the model, the caller does. The ABI version stays 1,
-  because no existing signature changed; `crxfast_version()` is `crxfast 0.2.0`. See
-  [notes/r5m2-ctmd-meta.md](notes/r5m2-ctmd-meta.md). Check `crxfast_r5m2_meta_size()` against
-  your struct, and probe the symbol, because a 0.1.0 build lacks it. `tools/crxmeta` prints the
+  `crxfast_open()`); they do not check the model, the caller does. The ABI version is 2;
+  `crxfast_version()` is `crxfast 0.3.0`. See
+  [notes/r5m2-ctmd-meta.md](notes/r5m2-ctmd-meta.md). Check `crxfast_struct_size(CRXFAST_STRUCT_R5M2_META)` against
+  your struct. `tools/crxmeta` prints the
   fields of files.
 
 Python:
@@ -130,7 +135,7 @@ with crxfast.Frame(lib, 'IMG_0001.CR3') as f:
     bayer = f.window(3936, 2422, 4142, 2628, threads=4)   # numpy uint16 (206, 206)
 ```
 
-`load()` checks `crxfast_abi_version()` and `crxfast_info_size()` against the binding. `crxfast.r5m2_meta(lib, path)` and `crxfast.camera_info(lib, path)` wrap the metadata calls (`None` when not available).
+`load()` checks `crxfast_abi_version()` and `crxfast_struct_size()` against the binding; a failed call raises `crxfast.CrxError` (`.status` is the `ic_status`). `crxfast.r5m2_meta(lib, path)` and `crxfast.camera_info(lib, path)` wrap the metadata calls (`None` when not available).
 
 ## Verification
 
