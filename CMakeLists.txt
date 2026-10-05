@@ -115,7 +115,8 @@ message(STATUS "crxfast: LibRaw from ${LIBRAW_SRC}; target ISA flags: '${CRXFAST
 find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------- libcrxfast
-add_library(crxfast SHARED src/crxfast.cpp)
+add_library(crxfast SHARED src/api.cpp src/bitstream.cpp src/ctmd.cpp src/header.cpp src/io.cpp src/linedec.cpp
+                              src/plane.cpp src/qstep.cpp src/wavelet.cpp)
 target_include_directories(crxfast PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_definitions(crxfast PRIVATE CRXFAST_BUILD_DLL)
 imgcore_library_defaults(crxfast)

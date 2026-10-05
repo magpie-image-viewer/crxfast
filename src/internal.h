@@ -1,0 +1,452 @@
+/* SPDX-License-Identifier: LGPL-2.1-only */
+/* internal.h - shared declarations of the crxfast decoder modules (not a public header).
+ * The decoder began as one file, crxfast.cpp, split by section into the modules below.
+ *
+ * Derived from LibRaw src/decoders/crx.cpp:
+ *   Copyright (C) 2018-2019 Alexey Danilchenko
+ *   Copyright (C) 2019 Alex Tutubalin, LibRaw LLC
+ * LibRaw offers that file under the GNU Lesser General Public License version 2.1 or the
+ * Common Development and Distribution License 1.0, at the user's choice. crxfast takes it
+ * under the LGPL version 2.1, and this file is distributed under the GNU Lesser General
+ * Public License version 2.1 only (see LICENSE and NOTICE.md).
+ *
+ * Changes against LibRaw:
+ *  - the bitstream reader works on a memory buffer filled by pread() in large chunks, with a
+ *    64-bit big-endian peek window (one unaligned load + clz per symbol, no per-symbol bounds
+ *    checks; the buffer is zero padded and bounds are checked once per line);
+ *  - the entropy decoders keep the bit position, kParam and sParam in locals;
+ *  - row-window decoding (rows above the window are entropy-decoded only, rows below are not
+ *    read) and plane selection, matching the behaviour of the patched LibRaw reference;
+ *  - optional within-frame threading: every (plane, subband) bitstream is decoded by a worker
+ *    into a coefficient buffer, then the per-plane inverse wavelet runs in parallel;
+#pragma once
+ *  - output goes straight into a caller-supplied uint16 window buffer.
+ */
+#include "crxfast.h"
+#include "libraw/libraw.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <intrin.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define CRX_INLINE inline __attribute__((always_inline))
+#define CRX_NOINLINE __attribute__((noinline))
+#define CRX_RESTRICT __restrict__
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#elif defined(_MSC_VER)
+#define CRX_INLINE __forceinline
+#define CRX_NOINLINE __declspec(noinline)
+#define CRX_RESTRICT __restrict
+#define LIKELY(x) (x)
+#define UNLIKELY(x) (x)
+#else
+#define CRX_INLINE inline
+#define CRX_NOINLINE
+#define CRX_RESTRICT
+#define LIKELY(x) (x)
+#define UNLIKELY(x) (x)
+#endif
+
+#define _abs(x) (((x) ^ ((int32_t)(x) >> 31)) - ((int32_t)(x) >> 31))
+#define _min(a, b) ((a) < (b) ? (a) : (b))
+#define _constrain(x, l, u) ((x) < (l) ? (l) : ((x) > (u) ? (u) : (x)))
+
+namespace crx {
+
+/* ---- portable bit helpers */
+static CRX_INLINE uint64_t bswap64(uint64_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap64(v);
+#elif defined(_MSC_VER)
+    return _byteswap_uint64(v);
+#else
+    return ((v & 0xffull) << 56) | ((v & 0xff00ull) << 40) | ((v & 0xff0000ull) << 24) | ((v & 0xff000000ull) << 8) |
+           ((v >> 8) & 0xff000000ull) | ((v >> 24) & 0xff0000ull) | ((v >> 40) & 0xff00ull) | (v >> 56);
+#endif
+}
+
+/* count of leading zero bits, v != 0 */
+static CRX_INLINE int clz64(uint64_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_clzll(v);
+#elif defined(_MSC_VER)
+    unsigned long idx;
+    _BitScanReverse64(&idx, v);
+    return 63 - (int)idx;
+#else
+    int n = 0;
+    while (!(v & (1ull << 63))) {
+        v <<= 1;
+        ++n;
+    }
+    return n;
+#endif
+}
+
+static CRX_INLINE uint64_t ld64be(const uint8_t *p)
+{
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return bswap64(v);
+}
+
+static uint32_t sgetn(int n, const uint8_t *s)
+{
+    uint32_t v = 0;
+    while (n-- > 0) v = (v << 8) | *s++;
+    return v;
+}
+
+/* ---- file access (io.cpp) */
+#ifdef _WIN32
+typedef HANDLE crx_fd;
+static const crx_fd CRX_BADFD = INVALID_HANDLE_VALUE;
+#else
+typedef int crx_fd;
+static const crx_fd CRX_BADFD = -1;
+#endif
+crx_fd crx_fopen(const char *path);
+void crx_fclose(crx_fd fd);
+int64_t crx_pread(crx_fd fd, void *buf, size_t n, int64_t off);
+/* Asks the kernel to start reading [off, off + n) into the page cache without waiting for it. */
+void crx_willneed(crx_fd fd, int64_t off, int64_t n);
+
+/* ---- bitstream (bitstream.cpp) */
+/* ------------------------------------------------------------------ bitstream */
+/* Bytes that must be buffered ahead of the bit position before a line is decoded. A symbol takes
+ * at most 64 bits (41 zeros + 1 + 21, or z + 1 + k with z <= 40 and k <= 15, plus a run flag),
+ * and a run takes fewer bits than the columns it covers, so one line of w columns needs at most
+ * 8 * w bytes; the slack covers the per-line run tail. */
+static size_t lineMarginBytes(uint32_t width) { return (size_t)width * 8 + 4096; }
+static const size_t PAD_BYTES = 64;       /* zero bytes after the buffered data (reads run up to ~40 past it) */
+static const size_t SLOW_LIMIT_BYTES = 32; /* slow symbol paths stop this far past the buffered data */
+static const size_t CHUNK_BYTES = 512 * 1024;
+
+struct Br {
+    uint8_t *buf;      /* allocation of cap + PAD_BYTES */
+    size_t cap;
+    size_t filled;     /* valid bytes in buf */
+    uint64_t bitpos;   /* bit position in buf */
+    int64_t next_off;  /* next file offset to read */
+    int64_t remaining; /* bytes of this stream not yet read */
+    size_t margin;     /* bytes kept buffered ahead of the bit position (lineMarginBytes) */
+    size_t first;      /* size of the first read; 0 once it is done */
+    crx_fd fd;
+    int error;
+};
+
+int br_init(Br *br, crx_fd fd, int64_t off, int64_t size, size_t first_chunk, size_t margin);
+void br_free(Br *br);
+CRX_NOINLINE int br_refill(Br *br);
+CRX_NOINLINE uint32_t rd_sym_slow(const uint8_t *buf, uint64_t &bp, int k, size_t limit_bytes);
+
+static CRX_INLINE int br_ensure(Br *br)
+{
+    if (LIKELY((br->filled << 3) - br->bitpos >= br->margin * 8 || br->remaining == 0)) return 0;
+    return br_refill(br);
+}
+
+/* bit position sanity check after a line: reading beyond the buffered bytes means a corrupt stream */
+static CRX_INLINE int br_check(Br *br) { return (br->bitpos >> 3) > br->filled ? -1 : 0; }
+
+static CRX_INLINE uint64_t br_peek(const uint8_t *buf, uint64_t bp) { return ld64be(buf + (bp >> 3)) << (bp & 7); }
+
+/* n in [1, 32] */
+static CRX_INLINE uint32_t rd_bits(const uint8_t *buf, uint64_t &bp, int n)
+{
+    uint64_t w = br_peek(buf, bp);
+    bp += n;
+    return (uint32_t)(w >> (64 - n));
+}
+
+static CRX_INLINE uint32_t rd_bit(const uint8_t *buf, uint64_t &bp)
+{
+    uint32_t b = (buf[bp >> 3] >> (7 - (bp & 7))) & 1;
+    ++bp;
+    return b;
+}
+
+static CRX_INLINE uint32_t rd_sym(const uint8_t *buf, uint64_t &bp, int k, size_t limit_bytes)
+{
+    uint64_t w = br_peek(buf, bp);
+    if (LIKELY(w)) {
+        int z = clz64(w);
+        if (LIKELY(z < 41)) {
+            if (LIKELY(z + k <= 55)) {
+                w <<= z + 1;
+                bp += z + 1 + k;
+                return (uint32_t)((w >> 1) >> (63 - k)) | ((uint32_t)z << k);
+            }
+            bp += z + 1;
+            if (k) return rd_bits(buf, bp, k) | ((uint32_t)z << k);
+            return (uint32_t)z;
+        }
+        bp += z + 1;
+        return rd_bits(buf, bp, 21);
+    }
+    return rd_sym_slow(buf, bp, k, limit_bytes);
+}
+
+static CRX_INLINE int32_t predictK(int32_t prevK, uint32_t bitCode, int32_t maxVal)
+{
+    int32_t newKParam =
+        prevK - (bitCode < (uint32_t)(1 << prevK >> 1)) + ((bitCode >> prevK) > 2) + ((bitCode >> prevK) > 5);
+    return !maxVal || newKParam < maxVal ? newKParam : maxVal;
+}
+
+
+/* ------------------------------------------------------------------ tables */
+static const int32_t exCoefNumTbl[144] = {
+    1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+    1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1, 2, 2, 1, 0, 0, 1, 1, 1, 1, 0, 0,
+    1, 1, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1, 2, 2, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0,
+    1, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 2, 2, 1, 1, 0, 1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+
+static const int32_t q_step_tbl[8] = {0x28, 0x2D, 0x33, 0x39, 0x40, 0x48, 0, 0};
+
+static const uint32_t JS[32] = {1,    1,    1,     1,     2,     2,     2,      2,      4,      4,     4,
+                                4,    8,    8,     8,     8,     0x10,  0x10,   0x20,   0x20,   0x40,  0x40,
+                                0x80, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000};
+
+static const uint32_t J[32] = {0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,    2,    3,    3,    3,    3,
+                               4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F};
+
+/* ------------------------------------------------------------------ structures */
+struct BandParam {
+    Br br;
+    int32_t subbandWidth;
+    int32_t subbandHeight;
+    int32_t roundedBitsMask;
+    int32_t roundedBits;
+    int32_t curLine;
+    int32_t *lineBuf0;
+    int32_t *lineBuf1;
+    int32_t *lineBuf2;
+    int32_t sParam;
+    int32_t kParam;
+    int32_t *paramData;
+    int32_t *nonProgrData;
+    bool supportsPartial;
+};
+
+struct Wavelet {
+    int32_t *subband0Buf;
+    int32_t *subband1Buf;
+    int32_t *subband2Buf;
+    int32_t *subband3Buf;
+    int32_t *lineBuf[8];
+    int16_t curLine;
+    int16_t curH;
+    int8_t fltTapH;
+    int16_t height;
+    int16_t width;
+};
+
+struct QStep {
+    uint32_t *qStepTbl;
+    int width;
+    int height;
+};
+
+/* static (per file) subband description */
+struct SubbandDesc {
+    uint16_t width, height;
+    int32_t qParam;
+    int32_t qStepBase;
+    uint32_t qStepMult;
+    bool supportsPartial;
+    int64_t dataSize;
+    int64_t dataOffset;
+    short rowStartAddOn, rowEndAddOn, colStartAddOn, colEndAddOn, levelShift;
+};
+
+struct CompDesc {
+    int8_t compNumber;
+    int64_t dataOffset;
+    int32_t compSize;
+    bool supportsPartial;
+    int32_t roundedBitsMask;
+    int8_t tileFlag;
+    std::vector<SubbandDesc> bands;
+};
+
+struct TileDesc {
+    int8_t tileFlag;
+    int8_t tileNumber;
+    int64_t dataOffset;
+    int32_t tileSize;
+    uint16_t width, height;
+    bool hasQPData;
+    uint32_t mdatQPDataSize;
+    uint16_t mdatExtraSize;
+    std::vector<CompDesc> comps;
+    std::vector<QStep> qStep;      /* per level */
+    std::vector<uint32_t> qStepData;
+};
+
+/* per decode, per subband state */
+struct Subband {
+    const SubbandDesc *d;
+    BandParam *bandParam;
+    int32_t *bandBuf;       /* one dequantised line */
+    int32_t kParam;         /* only for the old (qParam) format */
+    int32_t qParam;
+    int64_t mdatOffset;
+  /* prefetched lines (threaded mode) */
+    int32_t *pre;
+    int pre_count, pre_used;
+};
+
+struct PlaneComp {
+    const CompDesc *d;
+    std::vector<Subband> subBands;
+    std::vector<Wavelet> wvlt;
+    std::vector<int32_t> wvltData;
+    int8_t tileFlag;
+};
+
+enum TileFlags {
+    E_HAS_TILES_ON_THE_RIGHT = 1,
+    E_HAS_TILES_ON_THE_LEFT = 2,
+    E_HAS_TILES_ON_THE_BOTTOM = 4,
+    E_HAS_TILES_ON_THE_TOP = 8
+};
+
+/* ---- image description (header.cpp) */
+struct ImageDesc {
+    int version;
+    uint8_t nPlanes;
+    uint16_t planeWidth, planeHeight;
+    uint8_t subbandCount, levels, nBits, encType;
+    uint8_t medianBits;
+    uint8_t cfaLayout;
+    uint8_t tileCols, tileRows;
+    int64_t mdatOffset; /* start of the coded data (after the mdat header) */
+    int hdrTileWidth, hdrTileHeight;
+    std::vector<TileDesc> tiles;
+};
+
+} // namespace crx
+
+using namespace crx;
+
+/* ---- handle (api.cpp) */
+struct crxfast_handle {
+    crx_fd fd;
+    std::string path;
+    std::string model; /* LibRaw idata.model, for the CTMD calls */
+    crxfast_info info;
+    ImageDesc img;
+    int64_t data_offset, data_size;
+    int mdatHdrSize;
+    int last_rs, last_re;
+};
+
+namespace crx {
+
+/* ---- error slot (api.cpp) */
+void set_err(const std::string &s);
+
+/* ---- per-decode plane state (plane.cpp) */
+struct PlaneJob {
+    crxfast_handle *h;
+    int plane;
+    TileDesc *tile;
+    CompDesc *comp;
+    PlaneComp pc;
+    std::vector<uint8_t> paramStore; /* BandParam + line buffers per band */
+    std::vector<int32_t> bandLines; /* one line per band */
+    std::vector<std::vector<int32_t>> pre;
+    int rs, re;
+    int err;
+};
+
+
+struct Task {
+    int job, band, rows, skip;
+    size_t weight;
+};
+
+/* line source used by the wavelet (linedec.cpp) */
+int decodeLine(BandParam *param, int32_t *bandBuf);
+int decodeLineIQ(Subband *band, const QStep *qStep, int32_t *bandBuf);
+
+/* line source used by the wavelet: prefetched line if any, else decode now */
+static CRX_INLINE int bandLine(Subband *band, const QStep *qStep)
+{
+    if (band->pre_used < band->pre_count) {
+        memcpy(band->bandBuf, band->pre + (size_t)band->pre_used * band->d->width, band->d->width * sizeof(int32_t));
+        ++band->pre_used;
+        return 0;
+    }
+    return decodeLineIQ(band, qStep, band->bandBuf);
+}
+
+/* ---- wavelet (wavelet.cpp) */
+int32_t *idwtGetLine(PlaneComp *comp, int32_t level);
+int idwtDecode(PlaneComp *comp, int32_t level, const QStep *qStep);
+int idwtTransform(PlaneComp *comp, uint32_t level);
+int idwtInitialize(PlaneComp *comp, int32_t level, const QStep *qStep);
+
+/* ---- QP data (qstep.cpp) */
+void golombTop(const uint8_t *buf, uint64_t &bp, size_t lim, int32_t width, int32_t *lineBuf, int32_t *kParam,
+               int *err);
+void golombNormal(const uint8_t *buf, uint64_t &bp, size_t lim, int32_t width, int32_t *lineBuf0, int32_t *lineBuf1,
+                  int32_t *kParam, int *err);
+int makeQStep(int levels, TileDesc *tile, const int32_t *qpTable);
+
+/* ---- image headers (header.cpp) */
+int readImageHeaders(ImageDesc *img, const uint8_t *mdatPtr, int32_t mdatHdrSize, int tileWidth, int tileHeight,
+                     crx_fd fd);
+
+/* ---- planes (plane.cpp) */
+int bandRowsNeeded(const ImageDesc &img, int b, int re, int height);
+int setupPlane(PlaneJob *J);
+void freePlane(PlaneJob *J);
+int prefetchBand(PlaneJob *J, int b, int n, int skipRows);
+int runPlane(PlaneJob *J, bool prefetch, int x0, int y0, int x1, int y1, uint16_t *out, int out_stride);
+
+/* ---- CTMD CameraInfo (ctmd.cpp) */
+int block_of_fd(crx_fd fd, uint8_t *buf, int cap, int *big_endian);
+bool is_r5m2_model(const std::string &model);
+int meta_of_fd(crx_fd fd, crxfast_r5m2_meta *meta);
+
+/* Runs fn(fd, ...) on a file opened by path (the path forms of the exports). */
+template <class F> static int with_path(const char *path, F fn)
+{
+    if (!path) {
+        set_err("null path");
+        return -1;
+    }
+    crx_fd fd = crx_fopen(path);
+    if (fd == CRX_BADFD) {
+        set_err("cannot open file for reading");
+        return -2;
+    }
+    int rc = fn(fd);
+    crx_fclose(fd);
+    return rc;
+}
+
+
+} // namespace crx

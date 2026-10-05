@@ -5,7 +5,7 @@ crxfast is distributed under the GNU Lesser General Public License version 2.1 o
 
 ## Derived code: LibRaw `src/decoders/crx.cpp`
 
-The CRX (Canon CR3) decoder in `src/crxfast.cpp` is derived from the file
+The CRX (Canon CR3) decoder in `src/` (`linedec.cpp`, `wavelet.cpp`, `qstep.cpp`, `header.cpp`, `bitstream.cpp`) is derived from the file
 `src/decoders/crx.cpp` of LibRaw:
 
     Copyright (C) 2018-2019 Alexey Danilchenko
@@ -14,7 +14,7 @@ The CRX (Canon CR3) decoder in `src/crxfast.cpp` is derived from the file
 The entropy decoder, the dequantisation and the inverse wavelet follow that code; crxfast
 rewrote the bitstream reader, added row-window decoding, plane selection and threading, and
 writes straight into a caller's buffer (the list of changes is at the top of
-`src/crxfast.cpp`). Every output pixel is checked to be identical to LibRaw's decode (see the
+`src/internal.h`). Every output pixel is checked to be identical to LibRaw's decode (see the
 README).
 
 LibRaw offers its code under either the GNU LGPL version 2.1 or the Common Development and
