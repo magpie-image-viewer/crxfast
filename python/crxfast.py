@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-only
-"""ctypes binding to libcrxfast (see ../include/crxfast.h). Needs numpy.
+"""ctypes binding to libcrxfast (see ../include/crxfast/crxfast.h, ABI 2). Needs numpy.
 
     import crxfast
     lib = crxfast.load()                      # or crxfast.load('path/to/libcrxfast.so')
@@ -18,9 +18,54 @@ import sys
 
 import numpy as np
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 
-# bits of Meta.valid (CRXFAST_R5M2_* in crxfast.h)
+# --- imgcore types (include imgcore/imgcore.h), kept identical to magpie field/imgapi.py (to be created from this
+# copy): the structure fields, their order and the numbers below must match the header.
+IC_OK, IC_E_ARG, IC_E_NOMEM, IC_E_SMALL, IC_E_IO, IC_E_FORMAT, IC_E_DECODE, IC_E_INTERNAL = (
+    0,
+    -1,
+    -2,
+    -3,
+    -4,
+    -5,
+    -6,
+    -7,
+)
+IC_U8, IC_U16, IC_F32 = 1, 2, 3  # ic_pixel
+IC_GREY, IC_RGB8, IC_CFA_RGGB = 1, 2, 3  # ic_layout
+META_NA = 1  # CRXFAST_META_NA: not an error, the file has no such data
+STRUCT_INFO, STRUCT_R5M2_META = 1, 2  # enum crxfast_struct
+
+
+class IcImage(C.Structure):
+    """Mirror of ic_image: stride counts elements (not bytes) and may be negative."""
+
+    _fields_ = [
+        ('data', C.c_void_p),
+        ('width', C.c_int32),
+        ('height', C.c_int32),
+        ('stride', C.c_ssize_t),
+        ('pixel', C.c_int32),
+        ('layout', C.c_int32),
+    ]
+
+
+class IcBox(C.Structure):
+    """Mirror of ic_box: half-open [x0, x1) x [y0, y1)."""
+
+    _fields_ = [('x0', C.c_int32), ('y0', C.c_int32), ('x1', C.c_int32), ('y1', C.c_int32)]
+
+
+class CrxError(RuntimeError):
+    """A failed call: .status is the negative ic_status."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+# bits of Meta.valid (CRXFAST_R5M2_* in crxfast/ctmd.h)
 META_BITS = {
     'power_on_time': 0x001,
     'capture_time': 0x002,
@@ -35,7 +80,7 @@ META_BITS = {
 
 
 class Info(C.Structure):
-    """Mirror of crxfast_info in crxfast.h (field order and types must match)."""
+    """Mirror of crxfast_info in crxfast/crxfast.h (field order and types must match)."""
 
     _fields_ = [
         ('raw_width', C.c_int),
@@ -76,7 +121,7 @@ class Info(C.Structure):
 
 
 class Meta(C.Structure):
-    """Mirror of crxfast_r5m2_meta in crxfast.h (field order and types must match)."""
+    """Mirror of crxfast_r5m2_meta in crxfast/ctmd.h (field order and types must match)."""
 
     _fields_ = [
         ('valid', C.c_uint32),
@@ -126,34 +171,67 @@ def load(path=None):
             raise OSError('libcrxfast not found; tried: ' + ', '.join(candidates()))
         path = found[0]
     lib = C.CDLL(path)
-    lib.crxfast_abi_version.restype = C.c_int
-    lib.crxfast_info_size.restype = C.c_int
-    if lib.crxfast_abi_version() != ABI_VERSION or lib.crxfast_info_size() != C.sizeof(Info):
+    lib.crxfast_abi_version.restype = C.c_int32
+    if lib.crxfast_abi_version() != ABI_VERSION:
+        raise OSError('%s: ABI %d, this binding expects ABI %d' % (path, lib.crxfast_abi_version(), ABI_VERSION))
+    lib.crxfast_struct_size.restype = C.c_size_t
+    lib.crxfast_struct_size.argtypes = [C.c_int32]
+    if lib.crxfast_struct_size(STRUCT_INFO) != C.sizeof(Info) or lib.crxfast_struct_size(STRUCT_R5M2_META) != C.sizeof(
+        Meta
+    ):
         raise OSError(
-            '%s: ABI %d / info size %d, this binding expects ABI %d / info size %d'
-            % (path, lib.crxfast_abi_version(), lib.crxfast_info_size(), ABI_VERSION, C.sizeof(Info))
+            '%s: struct sizes %d / %d, this binding expects %d / %d'
+            % (
+                path,
+                lib.crxfast_struct_size(STRUCT_INFO),
+                lib.crxfast_struct_size(STRUCT_R5M2_META),
+                C.sizeof(Info),
+                C.sizeof(Meta),
+            )
         )
-    lib.crxfast_open.restype = C.c_void_p
-    lib.crxfast_open.argtypes = [C.c_char_p]
+    for name in (
+        'open',
+        'get_info',
+        'decode_window',
+        'decode_full',
+        'last_rows',
+        'get_camera_info',
+        'get_r5m2_meta',
+        'camera_info_path',
+        'r5m2_meta_path',
+    ):
+        getattr(lib, 'crxfast_' + name).restype = C.c_int32  # ic_status
+    lib.crxfast_open.argtypes = [C.c_char_p, C.POINTER(C.c_void_p)]
     lib.crxfast_close.argtypes = [C.c_void_p]
     lib.crxfast_close.restype = None
     lib.crxfast_get_info.argtypes = [C.c_void_p, C.POINTER(Info)]
-    lib.crxfast_decode_window.argtypes = [C.c_void_p] + [C.c_int] * 7 + [C.c_void_p, C.c_int]
-    lib.crxfast_decode_full.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_void_p, C.c_int]
-    lib.crxfast_last_rows.argtypes = [C.c_void_p, C.POINTER(C.c_int), C.POINTER(C.c_int)]
-    lib.crxfast_last_rows.restype = None
+    lib.crxfast_decode_window.argtypes = [
+        C.c_void_p,
+        C.POINTER(IcBox),
+        C.c_int32,
+        C.c_int32,
+        C.c_int32,
+        C.POINTER(IcImage),
+    ]
+    lib.crxfast_decode_full.argtypes = [C.c_void_p, C.c_int32, C.c_int32, C.POINTER(IcImage)]
+    lib.crxfast_last_rows.argtypes = [C.c_void_p, C.POINTER(C.c_int32), C.POINTER(C.c_int32)]
     lib.crxfast_last_error.restype = C.c_char_p
-    # R5 Mark II metadata (crxfast 0.2.0 and newer); absent in older builds of the same ABI
-    if hasattr(lib, 'crxfast_r5m2_meta_path'):
-        lib.crxfast_r5m2_meta_size.restype = C.c_int
-        if lib.crxfast_r5m2_meta_size() != C.sizeof(Meta):
-            raise OSError(
-                '%s: r5m2 meta size %d, this binding expects %d' % (path, lib.crxfast_r5m2_meta_size(), C.sizeof(Meta))
-            )
-        lib.crxfast_get_camera_info.argtypes = [C.c_void_p, C.c_char_p, C.c_int, C.POINTER(C.c_int)]
-        lib.crxfast_get_r5m2_meta.argtypes = [C.c_void_p, C.POINTER(Meta)]
-        lib.crxfast_camera_info_path.argtypes = [C.c_char_p, C.c_char_p, C.c_int, C.POINTER(C.c_int)]
-        lib.crxfast_r5m2_meta_path.argtypes = [C.c_char_p, C.POINTER(Meta)]
+    lib.crxfast_get_camera_info.argtypes = [
+        C.c_void_p,
+        C.c_char_p,
+        C.c_int32,
+        C.POINTER(C.c_int32),
+        C.POINTER(C.c_int32),
+    ]
+    lib.crxfast_get_r5m2_meta.argtypes = [C.c_void_p, C.POINTER(Meta)]
+    lib.crxfast_camera_info_path.argtypes = [
+        C.c_char_p,
+        C.c_char_p,
+        C.c_int32,
+        C.POINTER(C.c_int32),
+        C.POINTER(C.c_int32),
+    ]
+    lib.crxfast_r5m2_meta_path.argtypes = [C.c_char_p, C.POINTER(Meta)]
     lib.crxfast_version.restype = C.c_char_p
     lib.crxfast_isa.restype = C.c_char_p
     return lib
@@ -167,11 +245,16 @@ def _encode(path):
     return os.fsencode(os.fspath(path))
 
 
+def _check(lib, st, what=''):
+    if st < 0:
+        raise CrxError(st, (what + ': ' if what else '') + _err(lib))
+    return st
+
+
 def open(lib, path):
-    h = lib.crxfast_open(_encode(path))
-    if not h:
-        raise RuntimeError('%s: %s' % (path, _err(lib)))
-    return h
+    h = C.c_void_p()
+    _check(lib, lib.crxfast_open(_encode(path), C.byref(h)), str(path))
+    return h.value
 
 
 def close(lib, h):
@@ -180,61 +263,55 @@ def close(lib, h):
 
 def info(lib, h):
     i = Info()
-    if lib.crxfast_get_info(h, C.byref(i)):
-        raise RuntimeError(_err(lib))
+    _check(lib, lib.crxfast_get_info(h, C.byref(i)))
     return i
+
+
+def _bayer(arr):
+    """ic_image over a uint16 array with contiguous rows (the row stride may be wider than the width)."""
+    return IcImage(arr.ctypes.data, arr.shape[1], arr.shape[0], arr.strides[0] // 2, IC_U16, IC_CFA_RGGB)
 
 
 def decode_window(lib, h, x0, y0, x1, y1, plane_mask=15, threads=1, guard=0, out=None):
     """Bayer mosaic of the sensor window [x0,x1) x [y0,y1) (all even) as uint16 (y1-y0, x1-x0).
     guard 0 selects the library default (32), which is what keeps the window bit-identical to a
-    full-frame decode; smaller guards are not."""
+    full-frame decode; smaller guards are not. threads 0 uses all cores."""
     if out is None:
         out = np.zeros((y1 - y0, x1 - x0), dtype=np.uint16)
     if out.dtype != np.uint16 or out.shape != (y1 - y0, x1 - x0) or out.strides[1] != 2:
         raise ValueError('out must be a uint16 array of shape (y1-y0, x1-x0) with contiguous rows')
-    r = lib.crxfast_decode_window(h, x0, y0, x1, y1, plane_mask, threads, guard, out.ctypes.data, out.strides[0] // 2)
-    if r:
-        raise RuntimeError(_err(lib))
+    im = _bayer(out)
+    _check(lib, lib.crxfast_decode_window(h, C.byref(IcBox(x0, y0, x1, y1)), plane_mask, threads, guard, C.byref(im)))
     return out
 
 
 def decode_full(lib, h, plane_mask=15, threads=1):
     i = info(lib, h)
     out = np.zeros((i.raw_height, i.raw_width), dtype=np.uint16)
-    r = lib.crxfast_decode_full(h, plane_mask, threads, out.ctypes.data, i.raw_width)
-    if r:
-        raise RuntimeError(_err(lib))
+    im = _bayer(out)
+    _check(lib, lib.crxfast_decode_full(h, plane_mask, threads, C.byref(im)))
     return out
 
 
 def r5m2_meta(lib, path):
     """CTMD CameraInfo fields of an R5 Mark II file, read by path (no LibRaw open, about 0.01 ms warm).
     Returns a Meta, or None when the file is not an R5 Mark II / has no CameraInfo block; raises
-    OSError on a read error and AttributeError when the library is older than 0.2.0. Fields are valid
-    only where the matching META_BITS bit is set in .valid. The path form does not check the camera
-    model; the caller does."""
+    CrxError on a read error. Fields are valid only where the matching META_BITS bit is set in
+    .valid. The path form does not check the camera model; the caller does."""
     m = Meta()
-    r = lib.crxfast_r5m2_meta_path(_encode(path), C.byref(m))
-    if r == 1:
-        return None
-    if r:
-        raise OSError('%s: %s' % (path, _err(lib)))
-    return m
+    r = _check(lib, lib.crxfast_r5m2_meta_path(_encode(path), C.byref(m)), str(path))
+    return None if r == META_NA else m
 
 
 def camera_info(lib, path):
     """Raw CameraInfo block (4608 bytes on the R5 Mark II) and its byte order ('<' or '>') by path,
     or None when not available."""
-    be = C.c_int(0)
-    n = lib.crxfast_camera_info_path(_encode(path), None, 0, C.byref(be))
-    if n == 1:
+    be, n = C.c_int32(0), C.c_int32(0)
+    r = _check(lib, lib.crxfast_camera_info_path(_encode(path), None, 0, C.byref(n), C.byref(be)), str(path))
+    if r == META_NA:
         return None
-    if n < 0:
-        raise OSError('%s: %s' % (path, _err(lib)))
-    buf = C.create_string_buffer(n)
-    if lib.crxfast_camera_info_path(_encode(path), buf, n, C.byref(be)) != n:
-        raise OSError('%s: %s' % (path, _err(lib)))
+    buf = C.create_string_buffer(n.value)
+    _check(lib, lib.crxfast_camera_info_path(_encode(path), buf, n.value, C.byref(n), C.byref(be)), str(path))
     return buf.raw, ('>' if be.value else '<')
 
 

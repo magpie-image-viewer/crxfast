@@ -22,6 +22,15 @@ if(POLICY CMP0135)
   cmake_policy(SET CMP0135 NEW)
 endif()
 
+# imgcore: shared header-only support library, pulled with FetchContent (no submodule). Point a build at a
+# local checkout with -DFETCHCONTENT_SOURCE_DIR_IMGCORE=<path>.
+include(FetchContent)
+set(IMGCORE_GIT_TAG "bec5728bcc1299c776de3eadaacd711f862ecc71" CACHE STRING "imgcore commit to build against")
+FetchContent_Declare(imgcore
+  GIT_REPOSITORY https://github.com/magpie-image-viewer/imgcore.git
+  GIT_TAG ${IMGCORE_GIT_TAG})
+FetchContent_MakeAvailable(imgcore)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -106,10 +115,14 @@ message(STATUS "crxfast: LibRaw from ${LIBRAW_SRC}; target ISA flags: '${CRXFAST
 find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------- libcrxfast
-add_library(crxfast SHARED src/crxfast.cpp)
+add_library(crxfast SHARED src/api.cpp src/bitstream.cpp src/ctmd.cpp src/header.cpp src/io.cpp src/linedec.cpp
+                              src/plane.cpp src/qstep.cpp src/wavelet.cpp)
 target_include_directories(crxfast PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_definitions(crxfast PRIVATE CRXFAST_BUILD_DLL)
+imgcore_library_defaults(crxfast)
+imgcore_strict_fp(crxfast)
 target_link_libraries(crxfast PRIVATE crxfast_libraw Threads::Threads)
+target_link_libraries(crxfast PUBLIC imgcore::imgcore)
 if(MSVC)
   target_compile_options(crxfast PRIVATE /O2 /EHsc ${CRXFAST_ARCH_FLAGS})
 else()

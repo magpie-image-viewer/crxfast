@@ -18,7 +18,7 @@
 // src/decoders/crx.cpp exposes the thread_local crx_plane_mask / crx_row_start / crx_row_end
 // row-window hooks, LibRaw decodes the same planes and row window, which also makes its timing
 // comparable.
-#include "crxfast.h"
+#include "crxfast/crxfast.h"
 #include "libraw/libraw.h"
 #include <algorithm>
 #include <atomic>
@@ -58,6 +58,33 @@ static std::vector<Item> readList(const char *p)
     return items;
 }
 
+// ABI 2 call forms: an IC_U16 IC_CFA_RGGB image over a buffer of w x h elements, and the window call on it.
+static ic_image bayerImage(uint16_t *data, int w, int h)
+{
+    ic_image im{};
+    im.data = data;
+    im.width = w;
+    im.height = h;
+    im.stride = w;
+    im.pixel = IC_U16;
+    im.layout = IC_CFA_RGGB;
+    return im;
+}
+
+static ic_status decodeWin(crxfast_handle *h, int x0, int y0, int x1, int y1, int mask, int threads,
+                           std::vector<uint16_t> &buf)
+{
+    ic_box win{x0, y0, x1, y1};
+    ic_image im = bayerImage(buf.data(), x1 - x0, y1 - y0);
+    return crxfast_decode_window(h, &win, mask, threads, 32, &im);
+}
+
+static crxfast_handle *openFile(const char *path)
+{
+    crxfast_handle *h = nullptr;
+    return crxfast_open(path, &h) ? nullptr : h;
+}
+
 static void boxToWindow(const crxfast_info &I, const Item &it, int M, int &x0, int &y0, int &x1, int &y1)
 {
     int lm = I.cleft, tm = I.ctop;
@@ -86,7 +113,7 @@ static int cmdDump(int argc, char **argv)
                 auto &it = items[i];
                 std::string base = it.path.substr(it.path.find_last_of("/\\") + 1);
                 std::string outp = outdir + "/" + base.substr(0, base.find_last_of('.')) + ".crop";
-                crxfast_handle *h = crxfast_open(it.path.c_str());
+                crxfast_handle *h = openFile(it.path.c_str());
                 if (!h) {
                     fails++;
                     fprintf(stderr, "open fail %s: %s\n", it.path.c_str(), crxfast_last_error());
@@ -99,7 +126,7 @@ static int cmdDump(int argc, char **argv)
                 int wx0 = std::min(x0, 8), wx1 = std::max(x1, 8 + OBW);
                 int W = x1 - x0, H = y1 - y0, WW = wx1 - wx0;
                 buf.assign((size_t)WW * H, 0);
-                if (crxfast_decode_window(h, wx0, y0, wx1, y1, 15, inner, 32, buf.data(), WW)) {
+                if (decodeWin(h, wx0, y0, wx1, y1, 15, inner, buf)) {
                     fails++;
                     fprintf(stderr, "decode fail %s: %s\n", it.path.c_str(), crxfast_last_error());
                     crxfast_close(h);
@@ -157,7 +184,7 @@ static int cmdBench(int argc, char **argv)
                     if (i >= (int)items.size()) break;
                     auto &it = items[i];
                     double ta = now();
-                    crxfast_handle *h = crxfast_open(it.path.c_str());
+                    crxfast_handle *h = openFile(it.path.c_str());
                     double tb = now();
                     if (!h) {
                         fails++;
@@ -170,7 +197,7 @@ static int cmdBench(int argc, char **argv)
                     int W = x1 - x0, H = y1 - y0;
                     buf.assign((size_t)W * H, 0);
                     double tc = now();
-                    if (crxfast_decode_window(h, x0, y0, x1, y1, mask, inner, 32, buf.data(), W)) fails++;
+                    if (decodeWin(h, x0, y0, x1, y1, mask, inner, buf)) fails++;
                     double td = now();
                     crxfast_close(h);
                     best[i] = std::min(best[i], 1000 * (td - tc));
@@ -222,7 +249,7 @@ static int cmdFull(int argc, char **argv)
 {
     const char *path = argv[2];
     int inner = argc > 3 ? atoi(argv[3]) : 1, mask = argc > 4 ? atoi(argv[4]) : 15;
-    crxfast_handle *h = crxfast_open(path);
+    crxfast_handle *h = openFile(path);
     if (!h) {
         fprintf(stderr, "open fail: %s\n", crxfast_last_error());
         return 2;
@@ -231,7 +258,8 @@ static int cmdFull(int argc, char **argv)
     crxfast_get_info(h, &I);
     std::vector<uint16_t> buf((size_t)I.raw_width * I.raw_height, 0);
     double t0 = now();
-    int r = crxfast_decode_full(h, mask, inner, buf.data(), I.raw_width);
+    ic_image full = bayerImage(buf.data(), I.raw_width, I.raw_height);
+    int r = crxfast_decode_full(h, mask, inner, &full);
     double t1 = now();
     if (r) {
         fprintf(stderr, "decode fail: %s\n", crxfast_last_error());
@@ -280,7 +308,7 @@ static int cmdWindow(int argc, char **argv)
     const char *path = argv[2];
     int x0 = atoi(argv[3]), y0 = atoi(argv[4]), x1 = atoi(argv[5]), y1 = atoi(argv[6]);
     int inner = argc > 7 ? atoi(argv[7]) : 1;
-    crxfast_handle *h = crxfast_open(path);
+    crxfast_handle *h = openFile(path);
     if (!h) {
         fprintf(stderr, "open fail: %s\n", crxfast_last_error());
         return 2;
@@ -288,7 +316,7 @@ static int cmdWindow(int argc, char **argv)
     int W = x1 - x0, H = y1 - y0;
     std::vector<uint16_t> buf((size_t)W * H, 0);
     double t0 = now();
-    if (crxfast_decode_window(h, x0, y0, x1, y1, 15, inner, 32, buf.data(), W)) {
+    if (decodeWin(h, x0, y0, x1, y1, 15, inner, buf)) {
         fprintf(stderr, "decode fail: %s\n", crxfast_last_error());
         return 2;
     }

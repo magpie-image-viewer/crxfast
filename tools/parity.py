@@ -24,8 +24,8 @@ start rounded down and the end rounded up to even, clamped to the sensor. crxfas
 coordinates with even edges.
 
 Cases go through an adapter, `ADAPTERS[abi]`, never through the raw library. Each adapter method takes and returns
-plain Python values and numpy arrays, so another ABI (crxfast ABI 2) adds an adapter class with the same method
-names and the cases stay unchanged.
+plain Python values and numpy arrays; ABI 2 is a second adapter class with the same method names that maps its
+ic_status returns back to the ABI 1 numbers, so the cases and the recorded references stay unchanged.
 
 Exit status 0 when every case matches. Prints one line per case: `REC <case> <tag>`, `OK <case> <tag>` or
 `DIFF <case> <tag> <field> max_abs=<x> max_rel=<y> n=<count>`.
@@ -239,7 +239,166 @@ class Abi1:
         return r, _struct_dict(m)
 
 
-ADAPTERS = {1: Abi1}
+class IcImage(C.Structure):
+    """ic_image of imgcore/imgcore.h (stride in elements)."""
+
+    _fields_ = [
+        ('data', C.c_void_p),
+        ('width', C.c_int32),
+        ('height', C.c_int32),
+        ('stride', C.c_ssize_t),
+        ('pixel', C.c_int32),
+        ('layout', C.c_int32),
+    ]
+
+
+class IcBox(C.Structure):
+    """ic_box of imgcore/imgcore.h (half-open)."""
+
+    _fields_ = [('x0', C.c_int32), ('y0', C.c_int32), ('x1', C.c_int32), ('y1', C.c_int32)]
+
+
+IC_U16, IC_CFA_RGGB = 2, 3
+# ic_status of imgcore.h -> the ABI 1 return value the references were recorded with. IC_E_ARG was -1; an
+# unreadable or missing file was -2 (CTMD forms); an unsupported file was -2 and a decode failure -4 in the decode calls.
+STATUS_TO_ABI1 = {0: 0, 1: 1, -1: -1, -4: -2, -5: -2, -6: -4}
+CRXFAST_STRUCT_INFO, CRXFAST_STRUCT_R5M2_META = 1, 2
+
+
+class Abi2:
+    """Wrapper of libcrxfast ABI 2 with the methods and return values of Abi1, so the cases and the references
+    recorded from ABI 1 stay valid: statuses are mapped back to the ABI 1 numbers (STATUS_TO_ABI1), a camera info
+    length comes back as the status, a failed open as None. thread_map ({1: 0, 4: 0}) replaces the thread counts the
+    cases ask for, to run the recorded keys with automatic threads (0)."""
+
+    def __init__(self, lib, thread_map=None):
+        self.lib = lib
+        self.thread_map = thread_map or {}
+        # AttributeError here (ABI 1 library: no crxfast_struct_size) is the proof that adapters are selected by ABI
+        lib.crxfast_struct_size.restype = C.c_size_t
+        lib.crxfast_struct_size.argtypes = [C.c_int32]
+        lib.crxfast_open.restype = C.c_int32
+        lib.crxfast_open.argtypes = [C.c_char_p, C.POINTER(C.c_void_p)]
+        lib.crxfast_close.argtypes = [C.c_void_p]
+        lib.crxfast_close.restype = None
+        lib.crxfast_get_info.restype = C.c_int32
+        lib.crxfast_get_info.argtypes = [C.c_void_p, C.c_void_p]
+        lib.crxfast_decode_window.restype = C.c_int32
+        lib.crxfast_decode_window.argtypes = [C.c_void_p, C.c_void_p, C.c_int32, C.c_int32, C.c_int32, C.c_void_p]
+        lib.crxfast_decode_full.restype = C.c_int32
+        lib.crxfast_decode_full.argtypes = [C.c_void_p, C.c_int32, C.c_int32, C.c_void_p]
+        lib.crxfast_last_rows.restype = C.c_int32
+        lib.crxfast_last_rows.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p]
+        lib.crxfast_get_camera_info.restype = C.c_int32
+        lib.crxfast_get_camera_info.argtypes = [C.c_void_p, C.c_void_p, C.c_int32, C.c_void_p, C.c_void_p]
+        lib.crxfast_get_r5m2_meta.restype = C.c_int32
+        lib.crxfast_get_r5m2_meta.argtypes = [C.c_void_p, C.c_void_p]
+        lib.crxfast_camera_info_path.restype = C.c_int32
+        lib.crxfast_camera_info_path.argtypes = [C.c_char_p, C.c_void_p, C.c_int32, C.c_void_p, C.c_void_p]
+        lib.crxfast_r5m2_meta_path.restype = C.c_int32
+        lib.crxfast_r5m2_meta_path.argtypes = [C.c_char_p, C.c_void_p]
+        lib.crxfast_version.restype = C.c_char_p
+        lib.crxfast_isa.restype = C.c_char_p
+        lib.crxfast_last_error.restype = C.c_char_p
+        if lib.crxfast_struct_size(CRXFAST_STRUCT_INFO) != C.sizeof(Info1) or lib.crxfast_struct_size(
+            CRXFAST_STRUCT_R5M2_META
+        ) != C.sizeof(Meta1):
+            sys.exit('struct size mismatch: the library is not the ABI 2 this adapter knows')
+
+    @staticmethod
+    def _st(r):
+        return STATUS_TO_ABI1.get(r, r)
+
+    def _th(self, threads):
+        return self.thread_map.get(threads, threads)
+
+    def last_error(self):
+        return self.lib.crxfast_last_error().decode()
+
+    # -- build identity (manifest only)
+    def identity(self):
+        lib = self.lib
+        return {
+            'version': lib.crxfast_version().decode(),
+            'isa': lib.crxfast_isa().decode(),
+            'abi_version': lib.crxfast_abi_version(),
+            'info_size': lib.crxfast_struct_size(CRXFAST_STRUCT_INFO),
+        }
+
+    def r5m2_meta_size(self):
+        return self.lib.crxfast_struct_size(CRXFAST_STRUCT_R5M2_META)
+
+    # -- handle
+    def open(self, path):
+        """handle (int) or None on failure"""
+        h = C.c_void_p()
+        return h.value if self.lib.crxfast_open(os.fsencode(path), C.byref(h)) == 0 else None
+
+    def close(self, h):
+        self.lib.crxfast_close(h)
+
+    def info(self, h):
+        i = Info1()
+        r = self.lib.crxfast_get_info(h, C.byref(i))
+        return self._st(r), _struct_dict(i)
+
+    def window(self, h, x0, y0, x1, y1, plane_mask=15, threads=1, guard=0, stride=None):
+        w = max(x1 - x0, 1)
+        stride = w if stride is None else stride
+        out = np.full((max(y1 - y0, 1), max(stride, 1)), SENTINEL, np.uint16)
+        im = IcImage(out.ctypes.data, w, out.shape[0], stride, IC_U16, IC_CFA_RGGB)
+        box = IcBox(x0, y0, x1, y1)
+        r = self.lib.crxfast_decode_window(h, C.byref(box), plane_mask, self._th(threads), guard, C.byref(im))
+        return self._st(r), out
+
+    def full(self, h, plane_mask, threads, rows, cols, stride=None):
+        stride = cols if stride is None else stride
+        out = np.full((rows, max(stride, cols)), SENTINEL, np.uint16)
+        im = IcImage(out.ctypes.data, cols, rows, stride, IC_U16, IC_CFA_RGGB)
+        r = self.lib.crxfast_decode_full(h, plane_mask, self._th(threads), C.byref(im))
+        return self._st(r), out
+
+    def last_rows(self, h):
+        """(rs, re); (0, 0) when the call fails, which is what ABI 1 gave for a null handle"""
+        rs, re = C.c_int32(-7), C.c_int32(-7)
+        r = self.lib.crxfast_last_rows(h, C.byref(rs), C.byref(re))
+        return (rs.value, re.value) if r == 0 else (0, 0)
+
+    # -- CTMD metadata
+    def _info_result(self, r, buf, cap, length, be):
+        """ABI 1 shape: status = block length when there is one"""
+        st = length.value if r == 0 else self._st(r)
+        n = min(st, cap) if st > 1 else 0
+        return st, np.frombuffer(buf.raw[:n], np.uint8).copy(), be.value
+
+    def camera_info(self, h, cap, null_buf=False):
+        buf = C.create_string_buffer(max(cap, 1))
+        length, be = C.c_int32(-7), C.c_int32(-7)
+        r = self.lib.crxfast_get_camera_info(h, None if null_buf else buf, cap, C.byref(length), C.byref(be))
+        return self._info_result(r, buf, cap, length, be)
+
+    def camera_info_path(self, path, cap, null_buf=False):
+        buf = C.create_string_buffer(max(cap, 1))
+        length, be = C.c_int32(-7), C.c_int32(-7)
+        r = self.lib.crxfast_camera_info_path(
+            os.fsencode(path), None if null_buf else buf, cap, C.byref(length), C.byref(be)
+        )
+        return self._info_result(r, buf, cap, length, be)
+
+    def r5m2_meta(self, h):
+        m = Meta1()
+        C.memset(C.byref(m), 0xA5, C.sizeof(m))
+        r = self.lib.crxfast_get_r5m2_meta(h, C.byref(m))
+        return self._st(r), _struct_dict(m)
+
+    def r5m2_meta_path(self, path):
+        m = Meta1()
+        C.memset(C.byref(m), 0xA5, C.sizeof(m))
+        r = self.lib.crxfast_r5m2_meta_path(os.fsencode(path), C.byref(m))
+        return self._st(r), _struct_dict(m)
+
+
+ADAPTERS = {1: Abi1, 2: Abi2}
 
 
 # ------------------------------------------------------------------------------------------------ inputs
@@ -548,6 +707,8 @@ def main():
     ap.add_argument('--lib', help='path to libcrxfast.so (record, check)')
     ap.add_argument('--tag', default='default', help='name of the build: v3, default, ... (record, check)')
     ap.add_argument('--case', default='', help='run only cases whose name starts with this')
+    ap.add_argument('--thread-map', default='', help='ABI 2 only: replace thread counts, e.g. 1:0,4:0 (0 = automatic)')
+    ap.add_argument('--adapter', type=int, help='force this adapter instead of the one the library reports')
     a = ap.parse_args()
     if a.mode == 'tags':
         if len(a.tags) != 2:
@@ -556,10 +717,15 @@ def main():
     if not a.lib:
         ap.error('--lib is required')
     lib = C.CDLL(a.lib)
-    abi = lib.crxfast_abi_version()
+    abi = a.adapter or lib.crxfast_abi_version()
     if abi not in ADAPTERS:
         sys.exit(f'no adapter for crxfast ABI {abi}')
-    ad = ADAPTERS[abi](lib)
+    if a.thread_map:
+        if abi != 2:
+            sys.exit('--thread-map needs the ABI 2 adapter')
+        ad = Abi2(lib, {int(k): int(v) for k, v in (p.split(':') for p in a.thread_map.split(','))})
+    else:
+        ad = ADAPTERS[abi](lib)
     ident = ad.identity()
     d = store()
     manifest = load_manifest(d)
