@@ -74,6 +74,23 @@ std::string jnum(double v)
     return s;
 }
 
+/* A float with the fewest digits (15 to 17) that read back as the same double, for values that feed arithmetic
+ * (the focal-plane resolution): the Python reader passed the exact rational quotient on. */
+std::string jexact(double v)
+{
+    if (!std::isfinite(v)) throw Unsupported{"a rational with a zero denominator"};
+    char b[48];
+    for (int digits = 15; digits <= 17; digits++) {
+        snprintf(b, sizeof b, "%.*g", digits, v);
+        if (strtod(b, nullptr) == v) break;
+    }
+    std::string s = b;
+    for (char &c : s)
+        if (c == ',') c = '.';
+    if (s.find_first_of(".eE") == std::string::npos) s += ".0";
+    return s;
+}
+
 /* The object under construction: keys in insertion order, a repeated key replaces the value in place (a later tag
  * of higher priority overrides an earlier one). Values are JSON text. */
 struct Out {
@@ -787,7 +804,7 @@ std::string build_meta(const uint8_t *head, size_t n, int flags, crx_fd fd)
             for (auto &r : RES)
                 if (const Entry *e = exif.find(r.tag)) {
                     double v = rational(*e, eb);
-                    if (std::isfinite(v)) out.set(r.key, jnum(v));
+                    if (std::isfinite(v)) out.set(r.key, jexact(v));
                 }
             if (const Entry *e = exif.find(0xA210)) out.set("FocalPlaneResolutionUnit", jint(first16(*e, eb)));
             static const struct {
