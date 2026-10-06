@@ -21,6 +21,16 @@ LibRaw offers its code under either the GNU LGPL version 2.1 or the Common Devel
 Distribution License 1.0, at the user's choice. crxfast takes it under the LGPL version 2.1 and
 does not offer the CDDL option.
 
+## Derived tables: ExifTool
+
+The metadata reader (`src/meta.cpp`) follows the conversions, conditions and tag priorities of ExifTool by Phil Harvey
+(https://exiftool.org), version 13.59, which is distributed under the Perl Artistic License or the GNU GPL
+(at the user's choice). `tools/gen_meta_tables.pl` reads ExifTool's Canon and Exif tables with a local ExifTool
+checkout and writes `src/meta_tables.h` and `src/meta_tables.cpp`: the numbers and the texts ExifTool prints for them
+(Canon Quality, FocusMode, MeteringMode, AFConfig and so on). Only these facts are taken, as data; no ExifTool
+Perl code is part of crxfast, and building crxfast needs neither Perl nor ExifTool. Thanks to Phil Harvey and
+the ExifTool contributors, whose reverse-engineering of the Canon maker notes makes this possible.
+
 ## Linked library: LibRaw
 
 `libcrxfast` links LibRaw statically and uses `LibRaw::open_file()` to parse the CR3 container,
