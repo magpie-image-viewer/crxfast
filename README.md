@@ -124,6 +124,19 @@ ic_status crxfast_r5m2_meta_path(const char *path, crxfast_r5m2_meta *meta);
   your struct. `tools/crxmeta` prints the
   fields of files.
 
+- CR3 metadata as JSON text: `crxfast_read_meta()` (open handle), `crxfast_read_meta_path()` (no open, about 0.1 ms
+  warm) and `crxfast_read_meta_buf()` (header bytes the caller holds) read the CMT1, CMT2 and CMT3 TIFF blocks of the
+  CR3 header and the Canon binary sub-directories in them, and write one JSON object with ExifTool's tag names
+  and values (focus mode, AF boxes and sizes, lens, exposure, picture style, AF configuration and more; the list is in
+  [include/crxfast/meta.h](include/crxfast/meta.h)). The output is NUL terminated; pass `buf` and `cap`, `*length`
+  gets the size, and a too-small buffer returns `IC_E_SMALL` with nothing copied. Flags: `CRXFAST_META_PARTIAL`
+  (a value missing from a table prints ExifTool's "Unknown (N)" instead of failing) and `CRXFAST_META_MORE` (the
+  second tier: R5 Mark II and RF tags, lens limits, focus bracketing, `RawBitDepth`, focal-plane resolution, CTMD
+  keys of an R5 Mark II). Status `CRXFAST_META_UNSUPPORTED` (2) means the reader is unsure and the caller should ask
+  ExifTool; `crxfast_last_error()` has the reason. The value tables are generated from ExifTool's Canon tables by
+  `tools/gen_meta_tables.pl` (see [NOTICE.md](NOTICE.md)); building needs neither Perl nor ExifTool. No new struct and no ABI change:
+  the ABI version stays 2.
+
 Python:
 
 ```python
