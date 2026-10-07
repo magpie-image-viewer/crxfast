@@ -102,6 +102,9 @@ struct JobsGuard {
 static void decode_rows(crxfast_handle *h, int rs, int re, int x0, int y0, int x1, int y1, int plane_mask, int threads,
                         uint16_t *out, int out_stride)
 {
+    bool prune_hf = (plane_mask & CRXFAST_PRUNE_HF) != 0;
+    plane_mask &= 0x0F;
+
     ImageDesc &img = h->img;
     if (img.tileCols * img.tileRows != 1)
         throw ic::error(IC_E_FORMAT, "multi-tile CRX images are not supported by crxfast (untested)");
@@ -129,6 +132,7 @@ static void decode_rows(crxfast_handle *h, int rs, int re, int x0, int y0, int x
         J.comp = &tile->comps[p];
         J.rs = rs;
         J.re = re;
+        J.prune_hf = prune_hf;
         J.err = 0;
         if (setupPlane(&J)) throw ic::error(IC_E_DECODE, "plane setup failed");
     }
@@ -155,6 +159,7 @@ static void decode_rows(crxfast_handle *h, int rs, int re, int x0, int y0, int x
         for (size_t j = 0; j < jobs.size(); j++) {
             jobs[j].pre.assign(img.subbandCount, std::vector<int32_t>());
             for (int b = 0; b < img.subbandCount; b++) {
+                if (jobs[j].prune_hf && img.levels >= 3 && b >= 7) continue;
                 const SubbandDesc &d = jobs[j].comp->bands[b];
                 int lvl = b == 0 ? 0 : (b - 1) / 3;
                 int skip = rs > 0 ? (rs >> (img.levels - lvl)) : 0;

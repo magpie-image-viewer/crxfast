@@ -31,6 +31,12 @@
  * returns an ic_status (see imgcore/imgcore.h), images and boxes are ic_image and ic_box, threads 0 = all cores. */
 #define CRXFAST_ABI_VERSION 2
 
+/* plane_mask flags:
+ * Bits 0..3 select planes (0 = R, 1 = G1, 2 = G2, 3 = B).
+ * Bit 7 (0x80): CRXFAST_PRUNE_HF - prune Level 0 high-frequency subbands (bands 7, 8, 9).
+ * Skips entropy decoding and dequantization of bands 7, 8, 9; synthesizes the smooth base. */
+#define CRXFAST_PRUNE_HF 0x80
+
 #ifdef _WIN32
 #ifdef CRXFAST_BUILD_DLL
 #define CRXFAST_API __declspec(dllexport)
@@ -102,7 +108,8 @@ CRXFAST_API ic_status crxfast_get_info(const crxfast_handle *h, crxfast_info *in
  * at least win width x height; the window's pixel (x0, y0) lands at out (0, 0). Pixels of out beyond the window
  * are untouched.
  * plane_mask: bit p selects CRX plane p (0 = R, 1 = G1, 2 = G2, 3 = B); the pixels of planes
- * that are not selected are left untouched in out.
+ * that are not selected are left untouched in out. Set CRXFAST_PRUNE_HF (0x80) to skip Level 0
+ * high-frequency subbands (bands 7, 8, 9) and synthesize the smooth base.
  * Vertical window: the decoder produces plane rows [rs, re) with rs = max(0, (y0 - guard) / 2) & ~7
  * and re = (y1 + guard) / 2, exactly like the patched LibRaw reference (rows above rs are
  * entropy-decoded only, rows below re are never read). If re > plane_height - 16 the whole plane

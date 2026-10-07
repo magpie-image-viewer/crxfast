@@ -153,3 +153,16 @@ if(CRXFAST_TOOLS)
     target_compile_options(crxmeta PRIVATE -O2)
   endif()
 endif()
+
+# ---------------------------------------------------------------- tests
+enable_testing()
+add_executable(test_prune tests/test_prune.cpp src/wavelet.cpp src/bitstream.cpp src/io.cpp src/linedec.cpp src/qstep.cpp)
+target_include_directories(test_prune PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(test_prune PRIVATE crxfast_libraw imgcore::imgcore Threads::Threads)
+if(MSVC)
+  target_compile_options(test_prune PRIVATE /O2 /EHsc)
+else()
+  target_compile_options(test_prune PRIVATE -O2)
+endif()
+add_test(NAME test_prune COMMAND test_prune)
+

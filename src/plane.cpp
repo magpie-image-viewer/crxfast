@@ -51,6 +51,7 @@ int setupPlane(PlaneJob *J)
     int nb = img.subbandCount;
     pc.d = comp;
     pc.tileFlag = comp->tileFlag;
+    pc.prune_hf = J->prune_hf;
     pc.subBands.assign(nb, Subband());
 
     /* line buffers for the bands */
@@ -81,6 +82,7 @@ int setupPlane(PlaneJob *J)
         sb.pre_count = sb.pre_used = 0;
         sb.bandParam = 0;
         if (d.dataSize) {
+            if (J->prune_hf && img.levels >= 3 && b >= 7) continue;
             bool supportsPartial = false;
             uint32_t roundedBitsMask = 0;
             if (comp->supportsPartial && b == 0) {
@@ -155,6 +157,13 @@ void freePlane(PlaneJob *J)
  * rows below skipRows are decoded without dequantisation (they are never used) */
 int prefetchBand(PlaneJob *J, int b, int n, int skipRows)
 {
+    if (J->prune_hf && J->h->img.levels >= 3 && b >= 7) {
+        Subband &sb = J->pc.subBands[b];
+        sb.pre = 0;
+        sb.pre_count = 0;
+        sb.pre_used = 0;
+        return 0;
+    }
     Subband &sb = J->pc.subBands[b];
     const SubbandDesc &d = *sb.d;
     const QStep *qs = 0;
@@ -227,6 +236,7 @@ int runPlane(PlaneJob *J, bool prefetch, int x0, int y0, int x1, int y1, uint16_
     if (img.levels) {
         if (rs > 0 && !prefetch) {
             for (int b = 0; b < img.subbandCount; b++) {
+                if (J->prune_hf && img.levels >= 3 && b >= 7) continue;
                 Subband &sb = pc.subBands[b];
                 if (!sb.d->dataSize) continue;
                 int lvl = b == 0 ? 0 : (b - 1) / 3;

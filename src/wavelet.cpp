@@ -102,6 +102,7 @@ int idwtDecode(PlaneComp *comp, int32_t level, const QStep *qStep)
 
   Subband *sband = comp->subBands.data() + 3 * level;
   const QStep *qStepLevel = qStep ? qStep + level : 0;
+  bool skip_hf = comp->prune_hf && comp->wvlt.size() >= 3 && (level == (int)comp->wvlt.size() - 1);
 
   if (comp->wvlt[level].height - 3 <= comp->wvlt[level].curLine && !(comp->tileFlag & E_HAS_TILES_ON_THE_BOTTOM))
   {
@@ -113,7 +114,7 @@ int idwtDecode(PlaneComp *comp, int32_t level, const QStep *qStep)
       }
       else if (bandLine(sband, qStepLevel))
         return -1;
-      if (bandLine(sband + 1, qStepLevel)) return -1;
+      if (!skip_hf && bandLine(sband + 1, qStepLevel)) return -1;
     }
   }
   else
@@ -124,8 +125,11 @@ int idwtDecode(PlaneComp *comp, int32_t level, const QStep *qStep)
     }
     else if (bandLine(sband, qStepLevel))
       return -1;
-    if (bandLine(sband + 1, qStepLevel) || bandLine(sband + 2, qStepLevel) || bandLine(sband + 3, qStepLevel))
-      return -1;
+    if (!skip_hf)
+    {
+      if (bandLine(sband + 1, qStepLevel) || bandLine(sband + 2, qStepLevel) || bandLine(sband + 3, qStepLevel))
+        return -1;
+    }
   }
   return 0;
 }
@@ -356,11 +360,15 @@ int idwtInitialize(PlaneComp *comp, int32_t level, const QStep *qStep)
       return -1;
 
     int32_t *lineBufH0 = wavelet->lineBuf[wavelet->fltTapH + 3];
+    bool skip_hf = comp->prune_hf && comp->wvlt.size() >= 3 && (curLevel == (int)comp->wvlt.size() - 1);
     if (wavelet->height > 1)
     {
-      if (bandLine(bands + curBand + 1, qStepLevel) || bandLine(bands + curBand + 2, qStepLevel) ||
-          bandLine(bands + curBand + 3, qStepLevel))
-        return -1;
+      if (!skip_hf)
+      {
+        if (bandLine(bands + curBand + 1, qStepLevel) || bandLine(bands + curBand + 2, qStepLevel) ||
+            bandLine(bands + curBand + 3, qStepLevel))
+          return -1;
+      }
 
       int32_t *lineBufL0 = wavelet->lineBuf[0];
       int32_t *lineBufL1 = wavelet->lineBuf[1];
@@ -369,7 +377,10 @@ int idwtInitialize(PlaneComp *comp, int32_t level, const QStep *qStep)
       if (comp->tileFlag & E_HAS_TILES_ON_THE_TOP)
       {
         horizontal53(lineBufL0, wavelet->lineBuf[1], wavelet, comp->tileFlag);
-        if (bandLine(bands + curBand + 3, qStepLevel) || bandLine(bands + curBand + 2, qStepLevel)) return -1;
+        if (!skip_hf)
+        {
+          if (bandLine(bands + curBand + 3, qStepLevel) || bandLine(bands + curBand + 2, qStepLevel)) return -1;
+        }
 
         int32_t *band2Buf = wavelet->subband2Buf;
         int32_t *band3Buf = wavelet->subband3Buf;
@@ -425,7 +436,7 @@ int idwtInitialize(PlaneComp *comp, int32_t level, const QStep *qStep)
     }
     else
     {
-      if (bandLine(bands + curBand + 1, qStepLevel)) return -1;
+      if (!skip_hf && bandLine(bands + curBand + 1, qStepLevel)) return -1;
 
       int32_t *band0Buf = wavelet->subband0Buf;
       int32_t *band1Buf = wavelet->subband1Buf;

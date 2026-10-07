@@ -7,7 +7,7 @@
 //       times crxfast_decode_window (open timed separately); prints per-frame min over reps
 //   crxbench full  PATH [threads_inner] [plane_mask]
 //       decodes the full frame with crxfast and compares against LibRaw::unpack() in-process
-//   crxbench window PATH x0 y0 x1 y1 [threads_inner]
+//   crxbench window PATH x0 y0 x1 y1 [threads_inner] [plane_mask]
 //       decodes a sensor window with crxfast and compares it with LibRaw
 //
 // LIST lines are "path x0 y0 x1 y1 iso", the box in visible-image (JPEG) coordinates.
@@ -168,7 +168,7 @@ static int cmdBench(int argc, char **argv)
 {
     auto items = readList(argv[2]);
     int nthr = argc > 3 ? atoi(argv[3]) : 1, inner = argc > 4 ? atoi(argv[4]) : 1;
-    int mask = argc > 5 ? atoi(argv[5]) : 15, reps = argc > 6 ? atoi(argv[6]) : 1, M = argc > 7 ? atoi(argv[7]) : 32;
+    int mask = argc > 5 ? (int)strtol(argv[5], nullptr, 0) : 15, reps = argc > 6 ? atoi(argv[6]) : 1, M = argc > 7 ? atoi(argv[7]) : 32;
     std::vector<double> best(items.size(), 1e9), openMs(items.size(), 1e9);
     std::atomic<long> fails{0};
     double bestWall = 1e9;
@@ -248,7 +248,7 @@ static int compareBufs(const uint16_t *a, const uint16_t *b, int W, int H, int s
 static int cmdFull(int argc, char **argv)
 {
     const char *path = argv[2];
-    int inner = argc > 3 ? atoi(argv[3]) : 1, mask = argc > 4 ? atoi(argv[4]) : 15;
+    int inner = argc > 3 ? atoi(argv[3]) : 1, mask = argc > 4 ? (int)strtol(argv[4], nullptr, 0) : 15;
     crxfast_handle *h = openFile(path);
     if (!h) {
         fprintf(stderr, "open fail: %s\n", crxfast_last_error());
@@ -269,19 +269,22 @@ static int cmdFull(int argc, char **argv)
     LibRaw rp;
     if (rp.open_file(path)) return 2;
 #ifdef CRXBENCH_PATCHED_LIBRAW
-    crx_plane_mask = mask;
+    crx_plane_mask = mask & 0x0F;
     crx_row_start = 0;
     crx_row_end = 1 << 30;
 #endif
     t0 = now();
     if (rp.unpack()) return 2;
     t1 = now();
-    printf("libraw full unpack mask %d: %.1f ms\n", mask, 1000 * (t1 - t0));
+    printf("libraw full unpack mask %d: %.1f ms\n", mask & 0x0F, 1000 * (t1 - t0));
     const uint16_t *raw = rp.imgdata.rawdata.raw_image;
     int pitch = rp.imgdata.sizes.raw_pitch / 2;
     int bad = 0;
-    if (mask == 15) bad = compareBufs(buf.data(), raw, I.raw_width, I.raw_height, I.raw_width, pitch, "full frame");
-    else {
+    if (mask & CRXFAST_PRUNE_HF) {
+        printf("full frame with CRXFAST_PRUNE_HF: skipped pixel equality comparison against LibRaw\n");
+    } else if (mask == 15) {
+        bad = compareBufs(buf.data(), raw, I.raw_width, I.raw_height, I.raw_width, pitch, "full frame");
+    } else {
     // compare only the selected planes' pixels
         long nbad = 0;
         for (int y = 0; y < I.raw_height; y++)
@@ -295,10 +298,10 @@ static int cmdFull(int argc, char **argv)
     }
   // informational: header values vs LibRaw after unpack
     printf("info: cblack %d %d %d %d black %d | libraw after unpack cblack %u %u %u %u black %u | canon_black %d %d %d "
-           "%d\n",
-           I.cblack[0], I.cblack[1], I.cblack[2], I.cblack[3], I.black, rp.imgdata.color.cblack[0],
-           rp.imgdata.color.cblack[1], rp.imgdata.color.cblack[2], rp.imgdata.color.cblack[3], rp.imgdata.color.black,
-           I.canon_black[0], I.canon_black[1], I.canon_black[2], I.canon_black[3]);
+            "%d\n",
+            I.cblack[0], I.cblack[1], I.cblack[2], I.cblack[3], I.black, rp.imgdata.color.cblack[0],
+            rp.imgdata.color.cblack[1], rp.imgdata.color.cblack[2], rp.imgdata.color.cblack[3], rp.imgdata.color.black,
+            I.canon_black[0], I.canon_black[1], I.canon_black[2], I.canon_black[3]);
     crxfast_close(h);
     return bad;
 }
@@ -308,6 +311,7 @@ static int cmdWindow(int argc, char **argv)
     const char *path = argv[2];
     int x0 = atoi(argv[3]), y0 = atoi(argv[4]), x1 = atoi(argv[5]), y1 = atoi(argv[6]);
     int inner = argc > 7 ? atoi(argv[7]) : 1;
+    int mask = argc > 8 ? (int)strtol(argv[8], nullptr, 0) : 15;
     crxfast_handle *h = openFile(path);
     if (!h) {
         fprintf(stderr, "open fail: %s\n", crxfast_last_error());
@@ -316,18 +320,18 @@ static int cmdWindow(int argc, char **argv)
     int W = x1 - x0, H = y1 - y0;
     std::vector<uint16_t> buf((size_t)W * H, 0);
     double t0 = now();
-    if (decodeWin(h, x0, y0, x1, y1, 15, inner, buf)) {
+    if (decodeWin(h, x0, y0, x1, y1, mask, inner, buf)) {
         fprintf(stderr, "decode fail: %s\n", crxfast_last_error());
         return 2;
     }
     double t1 = now();
     int rs, re;
     crxfast_last_rows(h, &rs, &re);
-    printf("crxfast window rows [%d,%d): %.2f ms\n", rs, re, 1000 * (t1 - t0));
+    printf("crxfast window rows [%d,%d) mask %d: %.2f ms\n", rs, re, mask, 1000 * (t1 - t0));
     LibRaw rp;
     if (rp.open_file(path)) return 2;
 #ifdef CRXBENCH_PATCHED_LIBRAW
-    crx_plane_mask = 15;
+    crx_plane_mask = mask & 0x0F;
     crx_row_start = std::max(0, (y0 - 32) / 2);
     crx_row_end = (y1 + 32) / 2;
 #endif
@@ -341,7 +345,12 @@ static int cmdWindow(int argc, char **argv)
 #endif
     const uint16_t *raw = rp.imgdata.rawdata.raw_image;
     int pitch = rp.imgdata.sizes.raw_pitch / 2;
-    int bad = compareBufs(buf.data(), raw + (size_t)y0 * pitch + x0, W, H, W, pitch, "window");
+    int bad = 0;
+    if (mask & CRXFAST_PRUNE_HF) {
+        printf("window with CRXFAST_PRUNE_HF: skipped pixel equality comparison against LibRaw\n");
+    } else {
+        bad = compareBufs(buf.data(), raw + (size_t)y0 * pitch + x0, W, H, W, pitch, "window");
+    }
     crxfast_close(h);
     return bad;
 }

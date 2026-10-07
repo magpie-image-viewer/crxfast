@@ -325,6 +325,7 @@ struct PlaneComp {
     std::vector<Wavelet> wvlt;
     std::vector<int32_t> wvltData;
     int8_t tileFlag;
+    bool prune_hf;
 };
 
 enum TileFlags {
@@ -377,6 +378,7 @@ struct PlaneJob {
     std::vector<int32_t> bandLines; /* one line per band */
     std::vector<std::vector<int32_t>> pre;
     int rs, re;
+    bool prune_hf;
     int err;
 };
 
@@ -393,6 +395,10 @@ int decodeLineIQ(Subband *band, const QStep *qStep, int32_t *bandBuf);
 /* line source used by the wavelet: prefetched line if any, else decode now */
 static CRX_INLINE int bandLine(Subband *band, const QStep *qStep)
 {
+    if (!band->bandParam && band->pre_count == 0) {
+        memset(band->bandBuf, 0, band->d->width * sizeof(int32_t));
+        return 0;
+    }
     if (band->pre_used < band->pre_count) {
         memcpy(band->bandBuf, band->pre + (size_t)band->pre_used * band->d->width, band->d->width * sizeof(int32_t));
         ++band->pre_used;
