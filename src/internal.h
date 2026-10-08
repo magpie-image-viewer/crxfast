@@ -388,6 +388,32 @@ struct Task {
     size_t weight;
 };
 
+/* Multi-Symbol 10-bit LUT for Golomb-Rice Residuals (Venue 2) */
+struct LutEntry {
+    uint8_t bits_consumed; // 1..10 (0 if code length > 10, escape path)
+    uint8_t kp;            // updated k parameter (predictK)
+    uint16_t code;         // decoded Golomb code
+};
+
+extern const LutEntry (&s_lut)[9][1024];
+
+void unzigzag(int32_t *CRX_RESTRICT dst, const int32_t *CRX_RESTRICT src, int n);
+void unzigzag_scalar(int32_t *CRX_RESTRICT dst, const int32_t *CRX_RESTRICT src, int n);
+#if defined(__AVX2__)
+void unzigzag_avx2(int32_t *CRX_RESTRICT dst, const int32_t *CRX_RESTRICT src, int n);
+#endif
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+void unzigzag_avx512(int32_t *CRX_RESTRICT dst, const int32_t *CRX_RESTRICT src, int n);
+#endif
+
+void dequant_sh0_scalar(int32_t *bandBuf, const uint32_t *tblPtr, int32_t qStepBase, uint32_t qStepMult, int count);
+#if defined(__AVX2__)
+void dequant_sh0_avx2(int32_t *bandBuf, const uint32_t *tblPtr, int32_t qStepBase, uint32_t qStepMult, int count);
+#endif
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+void dequant_sh0_avx512(int32_t *bandBuf, const uint32_t *tblPtr, int32_t qStepBase, uint32_t qStepMult, int count);
+#endif
+
 /* line source used by the wavelet (linedec.cpp) */
 int decodeLine(BandParam *param, int32_t *bandBuf);
 int decodeLineIQ(Subband *band, const QStep *qStep, int32_t *bandBuf);

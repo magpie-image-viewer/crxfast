@@ -166,3 +166,14 @@ else()
 endif()
 add_test(NAME test_prune COMMAND test_prune)
 
+add_executable(test_cpu_opt tests/test_cpu_opt.cpp src/wavelet.cpp src/bitstream.cpp src/io.cpp src/linedec.cpp src/qstep.cpp)
+target_include_directories(test_cpu_opt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(test_cpu_opt PRIVATE crxfast_libraw imgcore::imgcore Threads::Threads)
+if(MSVC)
+  target_compile_options(test_cpu_opt PRIVATE /O2 /EHsc ${CRXFAST_ARCH_FLAGS})
+else()
+  target_compile_options(test_cpu_opt PRIVATE -O2 ${CRXFAST_ARCH_FLAGS})
+endif()
+add_test(NAME test_cpu_opt COMMAND test_cpu_opt)
+
+

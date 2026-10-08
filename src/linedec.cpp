@@ -11,6 +11,10 @@
  */
 #include "internal.h"
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
+
 namespace crx {
 
 /* ------------------------------------------------------------------ line decoders */
@@ -205,9 +209,49 @@ static CRX_INLINE void zero32(int32_t *p, int n)
  * accounted for (56..63 after every refill), p points at the byte holding bit count. Consuming
  * n <= 56 bits shifts acc and refills it branch-free from p; the refill load only depends on
  * the previous iteration, which keeps the load latency off the symbol-to-symbol chain. */
-static const int8_t KD[64] = {0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-                              2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-                              2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
+static constexpr int8_t KD[64] = {0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                                  2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                                  2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
+
+/* Venue 2: Multi-Symbol 10-bit LUT for Golomb-Rice Residuals (k in [0, 8], peek10 in [0, 1023]) */
+struct LutTable {
+    LutEntry entries[9][1024];
+};
+
+static constexpr LutTable initLut()
+{
+    LutTable t{};
+    for (int k = 0; k <= 8; ++k) {
+        for (uint32_t peek10 = 0; peek10 < 1024; ++peek10) {
+            int z = 0;
+            if (peek10 == 0) {
+                z = 64;
+            } else {
+                for (int b = 9; b >= 0; --b) {
+                    if ((peek10 >> b) & 1) break;
+                    ++z;
+                }
+            }
+            int L = z + 1 + k;
+            if (L <= 10) {
+                uint16_t code =
+                    (uint16_t)(((uint32_t)z << k) | ((((uint32_t)peek10 << (z + 1)) >> (10 - k)) & ((1U << k) - 1U)));
+                int kp = k + KD[z] - (int)(((peek10 >> 8) == 2) & (k != 0));
+                t.entries[k][peek10].bits_consumed = (uint8_t)L;
+                t.entries[k][peek10].kp = (uint8_t)kp;
+                t.entries[k][peek10].code = code;
+            } else {
+                t.entries[k][peek10].bits_consumed = 0;
+                t.entries[k][peek10].kp = 0;
+                t.entries[k][peek10].code = 0;
+            }
+        }
+    }
+    return t;
+}
+
+static constexpr LutTable s_lut_storage = initLut();
+const LutEntry (&s_lut)[9][1024] = s_lut_storage.entries;
 
 struct SlowSym {
     uint64_t bp;
@@ -314,7 +358,18 @@ static CRX_NOINLINE int decodeLineNoRefPrevLine(BandParam *param)
         if (n1 | n2 | prev) {
             uint32_t code;
             int kp;
+            uint32_t peek10 = (uint32_t)(acc >> 54);
+            if (LIKELY(k <= 8)) {
+                const LutEntry &e = s_lut[k][peek10];
+                if (LIKELY(e.bits_consumed != 0)) {
+                    code = e.code;
+                    kp = e.kp;
+                    RD_CONSUME(e.bits_consumed);
+                    goto sym_done;
+                }
+            }
             NR_SYM(code, kp);
+        sym_done:
             lb1[i + 1] = (int32_t)code;
             prev = (int32_t)code;
             k = NR_NEXTK(kp, lb2[i + 1]);
@@ -406,13 +461,66 @@ static CRX_NOINLINE int decodeLineNoRefPrevLine(BandParam *param)
     return 0;
 }
 
-/* zigzag decode of a raw-code line into bandBuf (the reference does this per symbol) */
-static CRX_INLINE void unzigzag(int32_t *CRX_RESTRICT dst, const int32_t *CRX_RESTRICT src, int n)
+/* Venue 1: zigzag decode of a raw-code line into bandBuf (SIMD and scalar) */
+void unzigzag_scalar(int32_t *CRX_RESTRICT dst, const int32_t *CRX_RESTRICT src, int n)
 {
     for (int i = 0; i < n; i++) {
         uint32_t c = (uint32_t)src[i];
         dst[i] = -(int32_t)(c & 1) ^ (int32_t)(c >> 1);
     }
+}
+
+#if defined(__AVX2__)
+void unzigzag_avx2(int32_t *CRX_RESTRICT dst, const int32_t *CRX_RESTRICT src, int n)
+{
+    int i = 0;
+    const __m256i one256 = _mm256_set1_epi32(1);
+    const __m256i zero256 = _mm256_setzero_si256();
+    for (; i + 8 <= n; i += 8) {
+        __m256i c = _mm256_loadu_si256((const __m256i *)(const void *)(src + i));
+        __m256i lsb = _mm256_and_si256(c, one256);
+        __m256i neg = _mm256_sub_epi32(zero256, lsb);
+        __m256i srl = _mm256_srli_epi32(c, 1);
+        __m256i res = _mm256_xor_si256(neg, srl);
+        _mm256_storeu_si256((__m256i *)(void *)(dst + i), res);
+    }
+    for (; i < n; i++) {
+        uint32_t c = (uint32_t)src[i];
+        dst[i] = -(int32_t)(c & 1) ^ (int32_t)(c >> 1);
+    }
+}
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+void unzigzag_avx512(int32_t *CRX_RESTRICT dst, const int32_t *CRX_RESTRICT src, int n)
+{
+    int i = 0;
+    const __m512i one512 = _mm512_set1_epi32(1);
+    const __m512i zero512 = _mm512_setzero_si512();
+    for (; i + 16 <= n; i += 16) {
+        __m512i c = _mm512_loadu_si512((const void *)(src + i));
+        __m512i lsb = _mm512_and_si512(c, one512);
+        __m512i neg = _mm512_sub_epi32(zero512, lsb);
+        __m512i srl = _mm512_srli_epi32(c, 1);
+        __m512i res = _mm512_xor_si512(neg, srl);
+        _mm512_storeu_si512((void *)(dst + i), res);
+    }
+    for (; i < n; i++) {
+        uint32_t c = (uint32_t)src[i];
+        dst[i] = -(int32_t)(c & 1) ^ (int32_t)(c >> 1);
+    }
+}
+#endif
+
+void unzigzag(int32_t *CRX_RESTRICT dst, const int32_t *CRX_RESTRICT src, int n)
+{
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    unzigzag_avx512(dst, src, n);
+#elif defined(__AVX2__)
+    unzigzag_avx2(dst, src, n);
+#else
+    unzigzag_scalar(dst, src, n);
+#endif
 }
 
 static int decodeTopLineL1(BandParam *param)
@@ -704,6 +812,65 @@ static CRX_INLINE int getSubbandRow(const SubbandDesc *band, int row)
                                                          : band->height - band->rowEndAddOn - band->rowStartAddOn - 1);
 }
 
+/* Venue 1: vectorized dequantization for sh == 0 */
+void dequant_sh0_scalar(int32_t *bandBuf, const uint32_t *tblPtr, int32_t qStepBase, uint32_t qStepMult, int count)
+{
+    for (int i = 0; i < count; ++i) {
+        int32_t quantVal = qStepBase + ((tblPtr[i] * qStepMult) >> 3);
+        bandBuf[i] *= _constrain(quantVal, 1, 0x168000);
+    }
+}
+
+#if defined(__AVX2__)
+void dequant_sh0_avx2(int32_t *bandBuf, const uint32_t *tblPtr, int32_t qStepBase, uint32_t qStepMult, int count)
+{
+    int i = 0;
+    const __m256i mult256 = _mm256_set1_epi32((int)qStepMult);
+    const __m256i base256 = _mm256_set1_epi32(qStepBase);
+    const __m256i min256 = _mm256_set1_epi32(1);
+    const __m256i max256 = _mm256_set1_epi32(0x168000);
+    for (; i + 8 <= count; i += 8) {
+        __m256i tbl = _mm256_loadu_si256((const __m256i *)(const void *)(tblPtr + i));
+        __m256i prod = _mm256_mullo_epi32(tbl, mult256);
+        __m256i shifted = _mm256_srli_epi32(prod, 3);
+        __m256i quantVal = _mm256_add_epi32(base256, shifted);
+        __m256i clamped = _mm256_max_epi32(min256, _mm256_min_epi32(quantVal, max256));
+        __m256i buf = _mm256_loadu_si256((const __m256i *)(const void *)(bandBuf + i));
+        __m256i res = _mm256_mullo_epi32(buf, clamped);
+        _mm256_storeu_si256((__m256i *)(void *)(bandBuf + i), res);
+    }
+    for (; i < count; ++i) {
+        int32_t quantVal = qStepBase + ((tblPtr[i] * qStepMult) >> 3);
+        bandBuf[i] *= _constrain(quantVal, 1, 0x168000);
+    }
+}
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+void dequant_sh0_avx512(int32_t *bandBuf, const uint32_t *tblPtr, int32_t qStepBase, uint32_t qStepMult, int count)
+{
+    int i = 0;
+    const __m512i mult512 = _mm512_set1_epi32((int)qStepMult);
+    const __m512i base512 = _mm512_set1_epi32(qStepBase);
+    const __m512i min512 = _mm512_set1_epi32(1);
+    const __m512i max512 = _mm512_set1_epi32(0x168000);
+    for (; i + 16 <= count; i += 16) {
+        __m512i tbl = _mm512_loadu_si512((const void *)(tblPtr + i));
+        __m512i prod = _mm512_mullo_epi32(tbl, mult512);
+        __m512i shifted = _mm512_srli_epi32(prod, 3);
+        __m512i quantVal = _mm512_add_epi32(base512, shifted);
+        __m512i clamped = _mm512_max_epi32(min512, _mm512_min_epi32(quantVal, max512));
+        __m512i buf = _mm512_loadu_si512((const void *)(bandBuf + i));
+        __m512i res = _mm512_mullo_epi32(buf, clamped);
+        _mm512_storeu_si512((void *)(bandBuf + i), res);
+    }
+    for (; i < count; ++i) {
+        int32_t quantVal = qStepBase + ((tblPtr[i] * qStepMult) >> 3);
+        bandBuf[i] *= _constrain(quantVal, 1, 0x168000);
+    }
+}
+#endif
+
 /* decode one line and dequantise it into bandBuf (LibRaw crxDecodeLineWithIQuantization) */
 int decodeLineIQ(Subband *band, const QStep *qStep, int32_t *bandBuf)
 {
@@ -726,9 +893,22 @@ int decodeLineIQ(Subband *band, const QStep *qStep, int32_t *bandBuf)
         }
         const int sh = d->levelShift;
         const int e = d->width - d->colEndAddOn;
-        for (int i = d->colStartAddOn; i < e; ++i) {
-            int32_t quantVal = qStepBase + ((qStepTblPtr[(i - d->colStartAddOn) >> sh] * qStepMult) >> 3);
-            bandBuf[i] *= _constrain(quantVal, 1, 0x168000);
+        if (sh == 0) {
+            int count = e - d->colStartAddOn;
+            if (count > 0) {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                dequant_sh0_avx512(bandBuf + d->colStartAddOn, qStepTblPtr, qStepBase, qStepMult, count);
+#elif defined(__AVX2__)
+                dequant_sh0_avx2(bandBuf + d->colStartAddOn, qStepTblPtr, qStepBase, qStepMult, count);
+#else
+                dequant_sh0_scalar(bandBuf + d->colStartAddOn, qStepTblPtr, qStepBase, qStepMult, count);
+#endif
+            }
+        } else {
+            for (int i = d->colStartAddOn; i < e; ++i) {
+                int32_t quantVal = qStepBase + ((qStepTblPtr[(i - d->colStartAddOn) >> sh] * qStepMult) >> 3);
+                bandBuf[i] *= _constrain(quantVal, 1, 0x168000);
+            }
         }
         int lastIdx = (d->width - d->colEndAddOn - d->colStartAddOn - 1) >> sh;
         for (int i = e; i < d->width; ++i) {
