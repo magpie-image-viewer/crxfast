@@ -213,46 +213,6 @@ static constexpr int8_t KD[64] = {0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
                                   2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
                                   2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
 
-/* Venue 2: Multi-Symbol 10-bit LUT for Golomb-Rice Residuals (k in [0, 8], peek10 in [0, 1023]) */
-struct LutTable {
-    LutEntry entries[9][1024];
-};
-
-static constexpr LutTable initLut()
-{
-    LutTable t{};
-    for (int k = 0; k <= 8; ++k) {
-        for (uint32_t peek10 = 0; peek10 < 1024; ++peek10) {
-            int z = 0;
-            if (peek10 == 0) {
-                z = 64;
-            } else {
-                for (int b = 9; b >= 0; --b) {
-                    if ((peek10 >> b) & 1) break;
-                    ++z;
-                }
-            }
-            int L = z + 1 + k;
-            if (L <= 10) {
-                uint16_t code =
-                    (uint16_t)(((uint32_t)z << k) | ((((uint32_t)peek10 << (z + 1)) >> (10 - k)) & ((1U << k) - 1U)));
-                int kp = k + KD[z] - (int)(((peek10 >> 8) == 2) & (k != 0));
-                t.entries[k][peek10].bits_consumed = (uint8_t)L;
-                t.entries[k][peek10].kp = (uint8_t)kp;
-                t.entries[k][peek10].code = code;
-            } else {
-                t.entries[k][peek10].bits_consumed = 0;
-                t.entries[k][peek10].kp = 0;
-                t.entries[k][peek10].code = 0;
-            }
-        }
-    }
-    return t;
-}
-
-static constexpr LutTable s_lut_storage = initLut();
-const LutEntry (&s_lut)[9][1024] = s_lut_storage.entries;
-
 struct SlowSym {
     uint64_t bp;
     uint32_t code;
@@ -358,18 +318,7 @@ static CRX_NOINLINE int decodeLineNoRefPrevLine(BandParam *param)
         if (n1 | n2 | prev) {
             uint32_t code;
             int kp;
-            uint32_t peek10 = (uint32_t)(acc >> 54);
-            if (LIKELY(k <= 8)) {
-                const LutEntry &e = s_lut[k][peek10];
-                if (LIKELY(e.bits_consumed != 0)) {
-                    code = e.code;
-                    kp = e.kp;
-                    RD_CONSUME(e.bits_consumed);
-                    goto sym_done;
-                }
-            }
             NR_SYM(code, kp);
-        sym_done:
             lb1[i + 1] = (int32_t)code;
             prev = (int32_t)code;
             k = NR_NEXTK(kp, lb2[i + 1]);

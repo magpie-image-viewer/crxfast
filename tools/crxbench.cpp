@@ -225,12 +225,18 @@ static int cmdBench(int argc, char **argv)
     return fails ? 1 : 0;
 }
 
-static int compareBufs(const uint16_t *a, const uint16_t *b, int W, int H, int strideA, int strideB, const char *what)
+/* Compares two W x H pixel buffers. planeMask selects the CRX planes (R, G1, G2, B = (y & 1) * 2 + (x & 1) of the
+ * sensor position, assumes cfa_layout 0) that take part; (ox, oy) is the sensor position of pixel (0, 0). The
+ * pixel count in the report is the number of compared pixels. */
+static int compareBufs(const uint16_t *a, const uint16_t *b, int W, int H, int strideA, int strideB, const char *what,
+                       int planeMask = 15, int ox = 0, int oy = 0)
 {
-    long bad = 0;
+    long bad = 0, total = 0;
     int fx = -1, fy = -1;
     for (int y = 0; y < H; y++)
-        for (int x = 0; x < W; x++)
+        for (int x = 0; x < W; x++) {
+            if (!((planeMask >> (((oy + y) & 1) * 2 + ((ox + x) & 1))) & 1)) continue;
+            total++;
             if (a[(size_t)y * strideA + x] != b[(size_t)y * strideB + x]) {
                 if (!bad) {
                     fx = x;
@@ -238,10 +244,11 @@ static int compareBufs(const uint16_t *a, const uint16_t *b, int W, int H, int s
                 }
                 bad++;
             }
+        }
     if (bad)
-        printf("%s: MISMATCH %ld pixels of %ld, first at x %d y %d (%u vs %u)\n", what, bad, (long)W * H, fx, fy,
+        printf("%s: MISMATCH %ld pixels of %ld, first at x %d y %d (%u vs %u)\n", what, bad, total, fx, fy,
                a[(size_t)fy * strideA + fx], b[(size_t)fy * strideB + fx]);
-    else printf("%s: identical (%d x %d)\n", what, W, H);
+    else printf("%s: identical (%ld pixels of %d x %d)\n", what, total, W, H);
     return bad ? 1 : 0;
 }
 
@@ -349,7 +356,7 @@ static int cmdWindow(int argc, char **argv)
     if (mask & CRXFAST_PRUNE_HF) {
         printf("window with CRXFAST_PRUNE_HF: skipped pixel equality comparison against LibRaw\n");
     } else {
-        bad = compareBufs(buf.data(), raw + (size_t)y0 * pitch + x0, W, H, W, pitch, "window");
+        bad = compareBufs(buf.data(), raw + (size_t)y0 * pitch + x0, W, H, W, pitch, "window", mask & 15, x0, y0);
     }
     crxfast_close(h);
     return bad;

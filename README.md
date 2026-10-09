@@ -52,6 +52,7 @@ Options:
 | `CRXFAST_LIBRAW_VERSION` | `0.22.1` | LibRaw release tag to download |
 | `CRXFAST_MARCH` | `native` (GCC/Clang), none (MSVC) | `-march` value, or `generic` for a portable build of the compiler's default target; with MSVC an `/arch:` value such as `AVX2` |
 | `CRXFAST_TOOLS` | `ON` | Build `crxbench` |
+| `CRXFAST_BUILD_TESTS` | `OFF` | Build and register `test_prune` and `test_cpu_opt` (run with `ctest`) |
 | `FETCHCONTENT_BASE_DIR` | inside the build dir | Where the LibRaw download is kept (standard CMake option) |
 
 `crxfast_isa()` reports what the library was compiled for (`znver5`, `znver4`, `x86-64-v4`,

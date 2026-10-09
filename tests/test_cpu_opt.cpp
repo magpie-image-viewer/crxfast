@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: LGPL-2.1-only
-// test_cpu_opt.cpp - unit test verifying Venue 1 and Venue 2 CPU optimizations.
+// test_cpu_opt.cpp - unit test verifying the Venue 1 CPU optimizations (the Venue 2 Golomb-Rice lookup table was
+// removed: it cost more than the clz path it replaced).
 //
 // Tests:
-// 1. Venue 2: Multi-symbol 10-bit LUT for Golomb-Rice residuals (s_lut) bit-exact parity
-//    against reference math across all k in [0, 8], all 1024 peek10 values, and trailing bits.
-// 2. Venue 1: unzigzag SIMD (AVX-512, AVX2) bit-exact parity against scalar reference.
-// 3. Venue 1: dequant_sh0 SIMD (AVX-512, AVX2) bit-exact parity against scalar reference.
-// 4. End-to-end decodeLineIQ with Subband and QStep structures.
+// 1. Venue 1: unzigzag SIMD (AVX-512, AVX2) bit-exact parity against scalar reference.
+// 2. Venue 1: dequant_sh0 SIMD (AVX-512, AVX2) bit-exact parity against scalar reference.
+// 3. End-to-end decodeLineIQ with Subband and QStep structures.
 
+#ifdef NDEBUG
+#undef NDEBUG // the checks are assert()s, keep them in Release builds
+#endif
 #include "internal.h"
 
 #include <cassert>
@@ -19,60 +21,10 @@
 
 using namespace crx;
 
-static const int8_t REF_KD[64] = {0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-                                  2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-                                  2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2};
-
-// Test 1: Venue 2 LUT bit-exact verification
-static void test_venue2_lut()
-{
-    printf("1. Testing Venue 2 Multi-Symbol 10-bit LUT parity...\n");
-    int tested_hits = 0;
-    int tested_escapes = 0;
-
-    // Test across all k in [0, 8] and all peek10 in [0, 1023]
-    const uint64_t trail_patterns[] = {
-        0x00000000000000ULL, 0x3FFFFFFFFFFFFFULL, 0x2AAAAAAAAAAAAAULL, 0x15555555555555ULL, 0x0F0F0F0F0F0F0FULL,
-    };
-
-    for (int k = 0; k <= 8; ++k) {
-        for (uint32_t peek10 = 0; peek10 < 1024; ++peek10) {
-            const LutEntry &entry = s_lut[k][peek10];
-
-            for (uint64_t trail : trail_patterns) {
-                uint64_t acc = ((uint64_t)peek10 << 54) | (trail & ((1ULL << 54) - 1));
-                uint64_t w = acc;
-
-                if ((w >> 23) != 0) {
-                    int z = clz64(w);
-                    int L = z + 1 + k;
-
-                    if (L <= 10) {
-                        uint32_t ref_code = (uint32_t)(((w << (z + 1)) >> 1) >> (63 - k)) | ((uint32_t)z << k);
-                        int ref_kp = k + REF_KD[z] - (int)(((w >> 62) == 2) & (k != 0));
-
-                        assert(entry.bits_consumed == (uint8_t)L);
-                        assert(entry.code == (uint16_t)ref_code);
-                        assert(entry.kp == (uint8_t)ref_kp);
-                        tested_hits++;
-                    } else {
-                        assert(entry.bits_consumed == 0);
-                        tested_escapes++;
-                    }
-                } else {
-                    assert(entry.bits_consumed == 0);
-                    tested_escapes++;
-                }
-            }
-        }
-    }
-    printf("   OK: LUT verified 100%% bit-exact (%d hit checks, %d escape checks)\n", tested_hits, tested_escapes);
-}
-
-// Test 2: Venue 1 unzigzag parity
+// Test 1: Venue 1 unzigzag parity
 static void test_venue1_unzigzag()
 {
-    printf("2. Testing Venue 1 unzigzag SIMD parity against scalar reference...\n");
+    printf("1. Testing Venue 1 unzigzag SIMD parity against scalar reference...\n");
 
     const int test_sizes[] = {0,  1,  2,  3,   7,   8,   9,   15,   16,   17,   31,
                               32, 63, 64, 127, 128, 511, 512, 1023, 1024, 2048, 4096};
@@ -113,10 +65,10 @@ static void test_venue1_unzigzag()
            sizeof(test_sizes) / sizeof(test_sizes[0]));
 }
 
-// Test 3: Venue 1 dequant_sh0 parity
+// Test 2: Venue 1 dequant_sh0 parity
 static void test_venue1_dequant()
 {
-    printf("3. Testing Venue 1 dequant_sh0 SIMD parity against scalar reference...\n");
+    printf("2. Testing Venue 1 dequant_sh0 SIMD parity against scalar reference...\n");
 
     const int test_sizes[] = {0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 127, 128, 512, 1024, 2048, 4096};
     const int32_t bases[] = {-10000, -1, 0, 1, 15, 500, 10000, 1500000};
@@ -172,8 +124,7 @@ static void test_venue1_dequant()
 
 int main()
 {
-    printf("=== crxfast CPU Optimization (Venue 1 & Venue 2) Parity Tests ===\n");
-    test_venue2_lut();
+    printf("=== crxfast CPU Optimization (Venue 1) Parity Tests ===\n");
     test_venue1_unzigzag();
     test_venue1_dequant();
     printf("=== ALL CPU OPTIMIZATION TESTS PASSED: 100%% BIT-EXACT ===\n");

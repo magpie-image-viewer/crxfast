@@ -15,6 +15,7 @@
 #                   x86-64-v3 and so on select a specific CPU. With MSVC the value is passed as
 #                   /arch: (AVX2, AVX512), and nothing is passed by default.
 #   CRXFAST_TOOLS   build crxbench and crxmeta (default ON)
+#   CRXFAST_BUILD_TESTS  build and register the test_prune and test_cpu_opt executables (default OFF)
 cmake_minimum_required(VERSION 3.16)
 project(crxfast VERSION 0.2.0 LANGUAGES C CXX)
 
@@ -42,6 +43,7 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 option(CRXFAST_TOOLS "Build the crxbench and crxmeta tools" ON)
+option(CRXFAST_BUILD_TESTS "Build and register the test_prune and test_cpu_opt tests" OFF)
 set(LIBRAW_DIR "" CACHE PATH "LibRaw source tree to use instead of downloading a release")
 set(CRXFAST_LIBRAW_VERSION "0.22.1" CACHE STRING "LibRaw release fetched when LIBRAW_DIR is not set")
 set(CRXFAST_LIBRAW_SHA256 "e676248284075605aa2697a66eeed7dc258820bd1d4988c724d29edffd726726"
@@ -155,25 +157,25 @@ if(CRXFAST_TOOLS)
 endif()
 
 # ---------------------------------------------------------------- tests
-enable_testing()
-add_executable(test_prune tests/test_prune.cpp src/wavelet.cpp src/bitstream.cpp src/io.cpp src/linedec.cpp src/qstep.cpp)
-target_include_directories(test_prune PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(test_prune PRIVATE crxfast_libraw imgcore::imgcore Threads::Threads)
-if(MSVC)
-  target_compile_options(test_prune PRIVATE /O2 /EHsc)
-else()
-  target_compile_options(test_prune PRIVATE -O2)
+if(CRXFAST_BUILD_TESTS)
+  enable_testing()
+  add_executable(test_prune tests/test_prune.cpp src/wavelet.cpp src/bitstream.cpp src/io.cpp src/linedec.cpp src/qstep.cpp)
+  target_include_directories(test_prune PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(test_prune PRIVATE crxfast_libraw imgcore::imgcore Threads::Threads)
+  if(MSVC)
+    target_compile_options(test_prune PRIVATE /O2 /EHsc)
+  else()
+    target_compile_options(test_prune PRIVATE -O2)
+  endif()
+  add_test(NAME test_prune COMMAND test_prune)
+
+  add_executable(test_cpu_opt tests/test_cpu_opt.cpp src/wavelet.cpp src/bitstream.cpp src/io.cpp src/linedec.cpp src/qstep.cpp)
+  target_include_directories(test_cpu_opt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(test_cpu_opt PRIVATE crxfast_libraw imgcore::imgcore Threads::Threads)
+  if(MSVC)
+    target_compile_options(test_cpu_opt PRIVATE /O2 /EHsc ${CRXFAST_ARCH_FLAGS})
+  else()
+    target_compile_options(test_cpu_opt PRIVATE -O2 ${CRXFAST_ARCH_FLAGS})
+  endif()
+  add_test(NAME test_cpu_opt COMMAND test_cpu_opt)
 endif()
-add_test(NAME test_prune COMMAND test_prune)
-
-add_executable(test_cpu_opt tests/test_cpu_opt.cpp src/wavelet.cpp src/bitstream.cpp src/io.cpp src/linedec.cpp src/qstep.cpp)
-target_include_directories(test_cpu_opt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(test_cpu_opt PRIVATE crxfast_libraw imgcore::imgcore Threads::Threads)
-if(MSVC)
-  target_compile_options(test_cpu_opt PRIVATE /O2 /EHsc ${CRXFAST_ARCH_FLAGS})
-else()
-  target_compile_options(test_cpu_opt PRIVATE -O2 ${CRXFAST_ARCH_FLAGS})
-endif()
-add_test(NAME test_cpu_opt COMMAND test_cpu_opt)
-
-

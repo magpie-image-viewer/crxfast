@@ -7,6 +7,9 @@
 // 3. Complete bypass of high-frequency subbands 7, 8, 9 during decoding.
 // 4. Smooth base synthesis with zero crashes.
 
+#ifdef NDEBUG
+#undef NDEBUG // the checks are assert()s, keep them in Release builds
+#endif
 #include "crxfast/crxfast.h"
 #include "internal.h"
 
