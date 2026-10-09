@@ -388,15 +388,6 @@ struct Task {
     size_t weight;
 };
 
-/* Multi-Symbol 10-bit LUT for Golomb-Rice Residuals (Venue 2) */
-struct LutEntry {
-    uint8_t bits_consumed; // 1..10 (0 if code length > 10, escape path)
-    uint8_t kp;            // updated k parameter (predictK)
-    uint16_t code;         // decoded Golomb code
-};
-
-extern const LutEntry (&s_lut)[9][1024];
-
 void unzigzag(int32_t *CRX_RESTRICT dst, const int32_t *CRX_RESTRICT src, int n);
 void unzigzag_scalar(int32_t *CRX_RESTRICT dst, const int32_t *CRX_RESTRICT src, int n);
 #if defined(__AVX2__)
