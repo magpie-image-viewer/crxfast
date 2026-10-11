@@ -35,7 +35,8 @@ IC_OK, IC_E_ARG, IC_E_NOMEM, IC_E_SMALL, IC_E_IO, IC_E_FORMAT, IC_E_DECODE, IC_E
 IC_U8, IC_U16, IC_F32 = 1, 2, 3  # ic_pixel
 IC_GREY, IC_RGB8, IC_CFA_RGGB = 1, 2, 3  # ic_layout
 META_NA = 1  # CRXFAST_META_NA: not an error, the file has no such data
-STRUCT_INFO, STRUCT_R5M2_META = 1, 2  # enum crxfast_struct
+STRUCT_INFO, STRUCT_R5M2_META, STRUCT_RENDER_PARAMS = 1, 2, 3  # enum crxfast_struct
+RENDER_LUT_N = 16384  # CRXFAST_RENDER_LUT_N
 
 
 class IcImage(C.Structure):
@@ -143,6 +144,20 @@ class Meta(C.Structure):
     ]
 
 
+class RenderParams(C.Structure):
+    """Mirror of crxfast_render_params in crxfast/crxfast.h (field order and types must match)."""
+
+    _fields_ = [
+        ('plane_mask', C.c_int32),
+        ('threads', C.c_int32),
+        ('black', C.c_float * 4),
+        ('white', C.c_float),
+        ('wb', C.c_float * 3),
+        ('rgb_cam', C.c_float * 9),
+        ('lut', C.c_void_p),
+    ]
+
+
 def library_names():
     if sys.platform == 'win32':
         return ['crxfast.dll', 'libcrxfast.dll']
@@ -214,6 +229,9 @@ def load(path=None):
         C.POINTER(IcImage),
     ]
     lib.crxfast_decode_full.argtypes = [C.c_void_p, C.c_int32, C.c_int32, C.POINTER(IcImage)]
+    if hasattr(lib, 'crxfast_render'):
+        lib.crxfast_render.restype = C.c_int32
+        lib.crxfast_render.argtypes = [C.c_void_p, C.POINTER(IcBox), C.POINTER(RenderParams), C.POINTER(IcImage)]
     lib.crxfast_last_rows.argtypes = [C.c_void_p, C.POINTER(C.c_int32), C.POINTER(C.c_int32)]
     lib.crxfast_last_error.restype = C.c_char_p
     lib.crxfast_get_camera_info.argtypes = [
@@ -293,6 +311,29 @@ def decode_full(lib, h, plane_mask=15, threads=1):
     return out
 
 
+def render(lib, h, box, lut, black, white, wb, rgb_cam, plane_mask=15, threads=1, out=None):
+    """RGB8 render of the sensor box (x0, y0, x1, y1) as uint8 (y1-y0, x1-x0, 3); see crxfast_render in crxfast.h.
+    black: 4 levels in CRX plane order R, G1, G2, B; wb: R, G, B multipliers; rgb_cam: 3 x 3 camera to linear sRGB;
+    lut: uint8 array of RENDER_LUT_N entries."""
+    x0, y0, x1, y1 = box
+    lut = np.ascontiguousarray(lut, dtype=np.uint8)
+    if lut.shape != (RENDER_LUT_N,):
+        raise ValueError('lut must have %d entries' % RENDER_LUT_N)
+    if out is None:
+        out = np.zeros((y1 - y0, x1 - x0, 3), dtype=np.uint8)
+    if out.dtype != np.uint8 or out.shape != (y1 - y0, x1 - x0, 3) or out.strides[2] != 1 or out.strides[1] != 3:
+        raise ValueError('out must be a uint8 array of shape (y1-y0, x1-x0, 3) with contiguous rows')
+    p = RenderParams()
+    p.plane_mask, p.threads, p.white = plane_mask, threads, white
+    p.black[:] = [float(v) for v in black]
+    p.wb[:] = [float(v) for v in wb]
+    p.rgb_cam[:] = [float(v) for v in np.asarray(rgb_cam, np.float32).reshape(9)]
+    p.lut = lut.ctypes.data
+    im = IcImage(out.ctypes.data, x1 - x0, y1 - y0, out.strides[0], IC_U8, IC_RGB8)
+    _check(lib, lib.crxfast_render(h, C.byref(IcBox(x0, y0, x1, y1)), C.byref(p), C.byref(im)))
+    return out
+
+
 def r5m2_meta(lib, path):
     """CTMD CameraInfo fields of an R5 Mark II file, read by path (no LibRaw open, about 0.01 ms warm).
     Returns a Meta, or None when the file is not an R5 Mark II / has no CameraInfo block; raises
@@ -326,6 +367,9 @@ class Frame:
 
     def window(self, x0, y0, x1, y1, plane_mask=15, threads=1, out=None):
         return decode_window(self.lib, self.h, x0, y0, x1, y1, plane_mask, threads, 0, out)
+
+    def render(self, box, lut, black, white, wb, rgb_cam, plane_mask=15, threads=1, out=None):
+        return render(self.lib, self.h, box, lut, black, white, wb, rgb_cam, plane_mask, threads, out)
 
     def full(self, plane_mask=15, threads=1):
         return decode_full(self.lib, self.h, plane_mask, threads)
