@@ -33,6 +33,20 @@ IC_OK, IC_E_ARG, IC_E_NOMEM, IC_E_SMALL, IC_E_IO, IC_E_FORMAT, IC_E_DECODE, IC_E
     -7,
 )
 IC_U8, IC_U16, IC_F32 = 1, 2, 3  # ic_pixel
+def encode_jpeg(lib, rgb, quality=92, threads=0, restart_mcus=0):
+    """Baseline 4:2:0 JPEG bytes of a uint8 (h, w, 3) array (rows may be strided, pixels contiguous), encoded in
+    segments on several threads; see crxfast_encode_jpeg in crxfast.h. Needs a library that exports it."""
+    if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.strides[2] != 1 or rgb.strides[1] != 3:
+        raise ValueError('rgb must be a uint8 array of shape (h, w, 3) with contiguous pixels')
+    im = IcImage(rgb.ctypes.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], IC_U8, IC_RGB8)
+    buf, n = C.POINTER(C.c_uint8)(), C.c_size_t(0)
+    _check(lib, lib.crxfast_encode_jpeg(C.byref(im), quality, threads, restart_mcus, C.byref(buf), C.byref(n)))
+    try:
+        return C.string_at(buf, n.value)
+    finally:
+        lib.crxfast_free(buf)
+
+
 IC_GREY, IC_RGB8, IC_CFA_RGGB = 1, 2, 3  # ic_layout
 META_NA = 1  # CRXFAST_META_NA: not an error, the file has no such data
 STRUCT_INFO, STRUCT_R5M2_META, STRUCT_RENDER_PARAMS = 1, 2, 3  # enum crxfast_struct
@@ -232,6 +246,18 @@ def load(path=None):
     if hasattr(lib, 'crxfast_render'):
         lib.crxfast_render.restype = C.c_int32
         lib.crxfast_render.argtypes = [C.c_void_p, C.POINTER(IcBox), C.POINTER(RenderParams), C.POINTER(IcImage)]
+    if hasattr(lib, 'crxfast_encode_jpeg'):
+        lib.crxfast_encode_jpeg.restype = C.c_int32
+        lib.crxfast_encode_jpeg.argtypes = [
+            C.POINTER(IcImage),
+            C.c_int32,
+            C.c_int32,
+            C.c_int32,
+            C.POINTER(C.POINTER(C.c_uint8)),
+            C.POINTER(C.c_size_t),
+        ]
+        lib.crxfast_free.restype = None
+        lib.crxfast_free.argtypes = [C.c_void_p]
     lib.crxfast_last_rows.argtypes = [C.c_void_p, C.POINTER(C.c_int32), C.POINTER(C.c_int32)]
     lib.crxfast_last_error.restype = C.c_char_p
     lib.crxfast_get_camera_info.argtypes = [
