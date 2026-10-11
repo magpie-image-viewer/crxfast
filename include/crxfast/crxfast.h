@@ -83,7 +83,7 @@ typedef struct crxfast_info {
     int tiles_x, tiles_y;         /* CRX tile grid (1 x 1 for the R5 II) */
 } crxfast_info;
 
-enum crxfast_struct { CRXFAST_STRUCT_INFO = 1, CRXFAST_STRUCT_R5M2_META = 2 };
+enum crxfast_struct { CRXFAST_STRUCT_INFO = 1, CRXFAST_STRUCT_R5M2_META = 2, CRXFAST_STRUCT_RENDER_PARAMS = 3 };
 
 /* CRXFAST_ABI_VERSION of the built library (2). */
 CRXFAST_API int32_t crxfast_abi_version(void);
@@ -124,6 +124,33 @@ CRXFAST_API ic_status crxfast_decode_full(crxfast_handle *h, int32_t plane_mask,
 
 /* Plane rows produced by the last decode call: [rs, re) in plane coordinates. */
 CRXFAST_API ic_status crxfast_last_rows(const crxfast_handle *h, int32_t *rs, int32_t *re);
+
+/* Entries of the tone LUT of crxfast_render. */
+#define CRXFAST_RENDER_LUT_N 16384
+
+/* Parameters of crxfast_render. Plane order is the CRX plane order (0 = R, 1 = G1, 2 = G2, 3 = B), whatever the
+ * cfa_layout; black[] therefore is not the canon_black[] order of crxfast_info (that one is R, G, B, G). */
+typedef struct crxfast_render_params {
+    int32_t plane_mask; /* 15 = full decode, 15 | CRXFAST_PRUNE_HF = pruned (the planes must all be selected) */
+    int32_t threads;    /* 0 = all cores, 1 = the calling thread only; used for the decode and for the render */
+    float black[4];     /* black level of R, G1, G2, B in sample units */
+    float white;        /* white (saturation) level in sample units, above every black[] */
+    float wb[3];        /* white balance multipliers of R, G, B (G = 1) */
+    float rgb_cam[9];   /* row-major 3 x 3: white-balanced camera RGB -> linear sRGB */
+    const uint8_t *lut; /* CRXFAST_RENDER_LUT_N entries: linear [0, 1] -> 8 bit output value; exposure, highlight
+                         * shoulder and gamma are baked in by the caller */
+} crxfast_render_params;
+
+/* Renders the box *crop (half-open, sensor coordinates, any parity, normally cleft, ctop, cleft + cwidth,
+ * ctop + cheight of the info) of the whole frame to out: an IC_U8 IC_RGB8 image of at least the box width x height;
+ * the box pixel (x0, y0) lands at out (0, 0).
+ * Pipeline: decode the box plus a 2 pixel pad (as crxfast_decode_window with the default guard; where the pad
+ * leaves the sensor the mosaic is mirrored, keeping the colour phase) -> subtract black[plane] -> scale by
+ * wb[colour] / (white - black[plane]) -> clip to [0, 1] (so a clipped highlight stays neutral) -> Malvar-He-Cutler
+ * demosaic -> clip to [0, 1] -> rgb_cam -> clip to [0, 1] -> lut[round(v * (CRXFAST_RENDER_LUT_N - 1))].
+ * The output does not depend on threads. */
+CRXFAST_API ic_status crxfast_render(crxfast_handle *h, const ic_box *crop, const crxfast_render_params *p,
+                                     ic_image *out);
 
 #ifdef __cplusplus
 }

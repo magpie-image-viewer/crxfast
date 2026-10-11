@@ -39,6 +39,9 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX /* std::min / std::max in render.cpp and api.cpp */
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <intrin.h>
@@ -447,6 +450,10 @@ int setupPlane(PlaneJob *J);
 void freePlane(PlaneJob *J);
 int prefetchBand(PlaneJob *J, int b, int n, int skipRows);
 int runPlane(PlaneJob *J, bool prefetch, int x0, int y0, int x1, int y1, uint16_t *out, int out_stride);
+
+/* ---- render (render.cpp) */
+void render_window(const uint16_t *win, ptrdiff_t wstride, int wx0, int wy0, int wx1, int wy1, int cfa_layout, int cx0,
+                   int cy0, int cw, int ch, const crxfast_render_params &p, uint8_t *out, ptrdiff_t ostride, int threads);
 
 /* ---- CTMD CameraInfo (ctmd.cpp) */
 int block_of_fd(crx_fd fd, uint8_t *buf, int cap, int *big_endian);

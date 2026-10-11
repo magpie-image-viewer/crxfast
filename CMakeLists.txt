@@ -15,7 +15,7 @@
 #                   x86-64-v3 and so on select a specific CPU. With MSVC the value is passed as
 #                   /arch: (AVX2, AVX512), and nothing is passed by default.
 #   CRXFAST_TOOLS   build crxbench and crxmeta (default ON)
-#   CRXFAST_BUILD_TESTS  build and register the test_prune and test_cpu_opt executables (default OFF)
+#   CRXFAST_BUILD_TESTS  build and register the test_prune and test_cpu_opt executables and the test_render script (default OFF)
 cmake_minimum_required(VERSION 3.16)
 project(crxfast VERSION 0.2.0 LANGUAGES C CXX)
 
@@ -118,7 +118,7 @@ find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------- libcrxfast
 add_library(crxfast SHARED src/api.cpp src/bitstream.cpp src/ctmd.cpp src/header.cpp src/io.cpp src/linedec.cpp
-                              src/meta.cpp src/meta_tables.cpp src/plane.cpp src/qstep.cpp src/wavelet.cpp)
+                              src/meta.cpp src/meta_tables.cpp src/plane.cpp src/qstep.cpp src/render.cpp src/wavelet.cpp)
 target_include_directories(crxfast PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_definitions(crxfast PRIVATE CRXFAST_BUILD_DLL)
 imgcore_library_defaults(crxfast)
@@ -178,4 +178,12 @@ if(CRXFAST_BUILD_TESTS)
     target_compile_options(test_cpu_opt PRIVATE -O2 ${CRXFAST_ARCH_FLAGS})
   endif()
   add_test(NAME test_cpu_opt COMMAND test_cpu_opt)
+
+  # numpy parity of crxfast_render; skips (passes) unless CRXFAST_TEST_CR3 lists CR3 files (see the script)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME test_render COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_render.py")
+    set_tests_properties(test_render PROPERTIES ENVIRONMENT "CRXFAST_LIB=$<TARGET_FILE:crxfast>"
+                         SKIP_REGULAR_EXPRESSION "SKIP test_render")
+  endif()
 endif()

@@ -233,6 +233,7 @@ CRXFAST_API size_t crxfast_struct_size(int32_t id)
     switch (id) {
     case CRXFAST_STRUCT_INFO: return sizeof(crxfast_info);
     case CRXFAST_STRUCT_R5M2_META: return sizeof(crxfast_r5m2_meta);
+    case CRXFAST_STRUCT_RENDER_PARAMS: return sizeof(crxfast_render_params);
     default: return 0;
     }
 }
@@ -390,6 +391,37 @@ CRXFAST_API ic_status crxfast_decode_full(crxfast_handle *h, int32_t plane_mask,
         uint16_t *dst = dest_of(out, I.raw_width, I.raw_height, &stride);
         decode_rows(h, 0, I.plane_height, 0, 0, I.raw_width, I.raw_height, plane_mask, ic::resolve_threads(threads, 0),
                     dst, stride);
+        return IC_OK;
+    });
+}
+
+CRXFAST_API ic_status crxfast_render(crxfast_handle *h, const ic_box *crop, const crxfast_render_params *p,
+                                     ic_image *out)
+{
+    return ic::api_guard([&]() -> ic_status {
+        ic::require(h && crop && p && out && p->lut, "invalid argument");
+        const crxfast_info &I = h->info;
+        const int x0 = crop->x0, y0 = crop->y0, x1 = crop->x1, y1 = crop->y1;
+        ic::require(x0 >= 0 && y0 >= 0 && x1 <= I.raw_width && y1 <= I.raw_height && x1 > x0 && y1 > y0,
+                    "crop must be inside the sensor");
+        ic::require((p->plane_mask & 0x0F) == 0x0F, "crxfast_render needs all four planes");
+        bool levels_ok = p->white > 0.f;
+        for (int i = 0; i < 4; i++) levels_ok = levels_ok && p->black[i] >= 0.f && p->black[i] < p->white;
+        ic::require(levels_ok, "black levels must be below the white level");
+        ic::require(p->wb[0] > 0.f && p->wb[1] > 0.f && p->wb[2] > 0.f, "white balance multipliers must be positive");
+        ic::ImageView<uint8_t> v = ic::ImageView<uint8_t>::from(out, IC_RGB8);
+        ic::require(v.width >= x1 - x0 && v.height >= y1 - y0, "output image is smaller than the crop");
+        /* the box plus the demosaic pad, even-aligned and inside the sensor (the rest is mirrored by the render) */
+        const int wx0 = std::max(0, x0 - 2) & ~1, wy0 = std::max(0, y0 - 2) & ~1;
+        const int wx1 = std::min(I.raw_width & ~1, (x1 + 3) & ~1), wy1 = std::min(I.raw_height & ~1, (y1 + 3) & ~1);
+        ic::require(wx1 - wx0 >= 4 && wy1 - wy0 >= 4, "sensor window too small");
+        const int ww = wx1 - wx0, wh = wy1 - wy0, threads = ic::resolve_threads(p->threads, 0);
+        std::unique_ptr<uint16_t[]> win(new uint16_t[(size_t)ww * wh]); /* every sample is written by the decode */
+        int rs = (wy0 - 32) / 2;
+        if (rs < 0) rs = 0;
+        decode_rows(h, rs, (wy1 + 32) / 2, wx0, wy0, wx1, wy1, p->plane_mask, threads, win.get(), ww);
+        render_window(win.get(), ww, wx0, wy0, wx1, wy1, I.cfa_layout, x0, y0, x1 - x0, y1 - y0, *p, v.data, v.stride,
+                      threads);
         return IC_OK;
     });
 }
