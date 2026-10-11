@@ -152,6 +152,18 @@ typedef struct crxfast_render_params {
 CRXFAST_API ic_status crxfast_render(crxfast_handle *h, const ic_box *crop, const crxfast_render_params *p,
                                      ic_image *out);
 
+/* Optional export (absent from a library built without libjpeg, CRXFAST_JPEG=OFF): baseline JPEG of an IC_U8 IC_RGB8
+ * image, 4:2:0, JFIF, quality 1..100 (libjpeg quality scale, standard tables, no optimized Huffman coding), the same
+ * pixels as a single-pass libjpeg encode at that quality. The image is split into restart segments (DRI) that are
+ * encoded on `threads` workers (0 = all cores) and joined into one stream; rows are read in place (any stride).
+ * restart_mcus: restart interval in 16 x 16 pixel MCUs; 0 = the library's choice; otherwise a divisor of the MCUs
+ * per row or a multiple of it (another value is rounded down to such a divisor).
+ * On success *out is a malloc'd buffer of *out_size bytes that the caller releases with crxfast_free. */
+CRXFAST_API ic_status crxfast_encode_jpeg(const ic_image *img, int32_t quality, int32_t threads, int32_t restart_mcus,
+                                          uint8_t **out, size_t *out_size);
+/* Releases a buffer returned by crxfast_encode_jpeg. */
+CRXFAST_API void crxfast_free(void *p);
+
 #ifdef __cplusplus
 }
 #endif

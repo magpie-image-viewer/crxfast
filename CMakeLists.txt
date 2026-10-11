@@ -14,6 +14,9 @@
 #                   gives a portable build for the compiler's default target; znver5, znver4,
 #                   x86-64-v3 and so on select a specific CPU. With MSVC the value is passed as
 #                   /arch: (AVX2, AVX512), and nothing is passed by default.
+#   CRXFAST_JPEG    export crxfast_encode_jpeg (threaded baseline JPEG encode with libjpeg-turbo); default ON when
+#                   find_package(JPEG) finds a libjpeg (libjpeg-turbo recommended). Without it the export is absent
+#                   and nothing else changes. Windows: vcpkg install libjpeg-turbo, -DCMAKE_TOOLCHAIN_FILE=<vcpkg>.
 #   CRXFAST_TOOLS   build crxbench and crxmeta (default ON)
 #   CRXFAST_BUILD_TESTS  build and register the test_prune and test_cpu_opt executables and the test_render script (default OFF)
 cmake_minimum_required(VERSION 3.16)
@@ -44,6 +47,7 @@ set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 option(CRXFAST_TOOLS "Build the crxbench and crxmeta tools" ON)
 option(CRXFAST_BUILD_TESTS "Build and register the test_prune and test_cpu_opt tests" OFF)
+option(CRXFAST_JPEG "Export crxfast_encode_jpeg (needs libjpeg)" ON)
 set(LIBRAW_DIR "" CACHE PATH "LibRaw source tree to use instead of downloading a release")
 set(CRXFAST_LIBRAW_VERSION "0.22.1" CACHE STRING "LibRaw release fetched when LIBRAW_DIR is not set")
 set(CRXFAST_LIBRAW_SHA256 "e676248284075605aa2697a66eeed7dc258820bd1d4988c724d29edffd726726"
@@ -115,6 +119,15 @@ endif()
 message(STATUS "crxfast: LibRaw from ${LIBRAW_SRC}; target ISA flags: '${CRXFAST_ARCH_FLAGS}'")
 
 find_package(Threads REQUIRED)
+set(CRXFAST_JPEG_ACTIVE OFF)
+if(CRXFAST_JPEG)
+  find_package(JPEG)
+  if(JPEG_FOUND)
+    set(CRXFAST_JPEG_ACTIVE ON)
+  else()
+    message(STATUS "crxfast: libjpeg not found, crxfast_encode_jpeg is not built")
+  endif()
+endif()
 
 # ---------------------------------------------------------------- libcrxfast
 add_library(crxfast SHARED src/api.cpp src/bitstream.cpp src/ctmd.cpp src/header.cpp src/io.cpp src/linedec.cpp
@@ -125,6 +138,11 @@ imgcore_library_defaults(crxfast)
 imgcore_strict_fp(crxfast)
 target_link_libraries(crxfast PRIVATE crxfast_libraw Threads::Threads)
 target_link_libraries(crxfast PUBLIC imgcore::imgcore)
+if(CRXFAST_JPEG_ACTIVE)
+  target_sources(crxfast PRIVATE src/jpeg.cpp)
+  target_link_libraries(crxfast PRIVATE JPEG::JPEG)
+  message(STATUS "crxfast: crxfast_encode_jpeg with ${JPEG_LIBRARIES}")
+endif()
 if(MSVC)
   target_compile_options(crxfast PRIVATE /O2 /EHsc ${CRXFAST_ARCH_FLAGS})
 else()
@@ -185,5 +203,9 @@ if(CRXFAST_BUILD_TESTS)
     add_test(NAME test_render COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_render.py")
     set_tests_properties(test_render PROPERTIES ENVIRONMENT "CRXFAST_LIB=$<TARGET_FILE:crxfast>"
                          SKIP_REGULAR_EXPRESSION "SKIP test_render")
+    # the segmented JPEG encode against a single-pass libjpeg encode (PIL); skips without the export or PIL
+    add_test(NAME test_jpeg COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jpeg.py")
+    set_tests_properties(test_jpeg PROPERTIES ENVIRONMENT "CRXFAST_LIB=$<TARGET_FILE:crxfast>"
+                         SKIP_REGULAR_EXPRESSION "SKIP test_jpeg")
   endif()
 endif()
