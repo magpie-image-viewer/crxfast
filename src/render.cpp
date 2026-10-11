@@ -43,68 +43,63 @@ static CRX_INLINE int mirror(int i, int lo, int hi)
     return i < lo ? lo : (i >= hi ? hi - 1 : i); /* only a window narrower than the pad gets here */
 }
 
-/* Tone-mapped output of one demosaiced pixel (camera RGB in [0, 1] after the clip) to dst[0..2]. */
-static CRX_INLINE void finish(float r, float g, float b, const float *M, const uint8_t *lut, uint8_t *dst)
-{
-    const float top = (float)(CRXFAST_RENDER_LUT_N - 1);
-    r = r < 0.f ? 0.f : (r > 1.f ? 1.f : r);
-    g = g < 0.f ? 0.f : (g > 1.f ? 1.f : g);
-    b = b < 0.f ? 0.f : (b > 1.f ? 1.f : b);
-    float o0 = M[0] * r + M[1] * g + M[2] * b;
-    float o1 = M[3] * r + M[4] * g + M[5] * b;
-    float o2 = M[6] * r + M[7] * g + M[8] * b;
-    o0 = o0 < 0.f ? 0.f : (o0 > 1.f ? 1.f : o0);
-    o1 = o1 < 0.f ? 0.f : (o1 > 1.f ? 1.f : o1);
-    o2 = o2 < 0.f ? 0.f : (o2 > 1.f ? 1.f : o2);
-    dst[0] = lut[(int)(o0 * top + 0.5f)];
-    dst[1] = lut[(int)(o1 * top + 0.5f)];
-    dst[2] = lut[(int)(o2 * top + 0.5f)];
-}
-
-/* Malvar-He-Cutler demosaic of the pixel at m[0] (row stride S) whose sensor row holds the colours CA, CB (0 R,
- * 1 G, 2 B) in its even and odd columns; SLOT picks which of the two this pixel has. */
+/* Demosaic of one pixel into planar r, g, b (no clip, no matrix). */
 template <int CA, int CB, int SLOT>
-static CRX_INLINE void demosaic_px(const float *m, ptrdiff_t S, const float *M, const uint8_t *lut, uint8_t *dst)
+static CRX_INLINE void demosaic_px(const float *m, ptrdiff_t S, float *R, float *G, float *B)
 {
     const int C = SLOT ? CB : CA;
     const bool red_row = CA == 0 || CB == 0;
     const float c = m[0];
     const float diag = m[-S - 1] + m[-S + 1] + m[S - 1] + m[S + 1];
-    float r, g, b;
     if (C == 1) {
         const float hz = 0.625f * c + 0.5f * (m[-1] + m[1]) - 0.125f * (m[-2] + m[2]) +
                          0.0625f * (m[-2 * S] + m[2 * S]) - 0.125f * diag;
         const float vt = 0.625f * c + 0.5f * (m[-S] + m[S]) - 0.125f * (m[-2 * S] + m[2 * S]) +
                          0.0625f * (m[-2] + m[2]) - 0.125f * diag;
-        g = c;
-        r = red_row ? hz : vt;
-        b = red_row ? vt : hz;
+        *G = c;
+        *R = red_row ? hz : vt;
+        *B = red_row ? vt : hz;
     } else {
         const float far4 = m[-2] + m[2] + m[-2 * S] + m[2 * S];
         const float cross = m[-1] + m[1] + m[-S] + m[S];
-        g = 0.5f * c + 0.25f * cross - 0.125f * far4;
+        *G = 0.5f * c + 0.25f * cross - 0.125f * far4;
         const float cc = 0.75f * c + 0.25f * diag - 0.1875f * far4;
-        r = C == 0 ? c : cc;
-        b = C == 0 ? cc : c;
+        *R = C == 0 ? c : cc;
+        *B = C == 0 ? cc : c;
     }
-    finish(r, g, b, M, lut, dst);
 }
 
 /* One output row of cw pixels; m points at the mosaic pixel of output column 0, s0 is the slot (sensor column
- * parity) of that column. */
+ * parity) of that column. Two passes: the demosaic into the planar row buffers R, G, B, then clip, matrix, clip and
+ * LUT index in a loop the compiler vectorizes (the one-pass form, with the LUT bytes stored inside the pixel, stayed
+ * scalar: about 3 x slower for the same bytes). I holds 3 * cw LUT indices. */
 template <int CA, int CB>
-static void demosaic_row(const float *m, ptrdiff_t S, int cw, int s0, const float *M, const uint8_t *lut, uint8_t *dst)
+static void demosaic_row(const float *m, ptrdiff_t S, int cw, int s0, const float *M, const uint8_t *lut, uint8_t *dst,
+                         float *R, float *G, float *B, int32_t *I)
 {
     int x = 0;
     if (s0 && cw > 0) {
-        demosaic_px<CA, CB, 1>(m, S, M, lut, dst);
+        demosaic_px<CA, CB, 1>(m, S, R, G, B);
         x = 1;
     }
     for (; x + 1 < cw; x += 2) {
-        demosaic_px<CA, CB, 0>(m + x, S, M, lut, dst + 3 * x);
-        demosaic_px<CA, CB, 1>(m + x + 1, S, M, lut, dst + 3 * x + 3);
+        demosaic_px<CA, CB, 0>(m + x, S, R + x, G + x, B + x);
+        demosaic_px<CA, CB, 1>(m + x + 1, S, R + x + 1, G + x + 1, B + x + 1);
     }
-    if (x < cw) demosaic_px<CA, CB, 0>(m + x, S, M, lut, dst + 3 * x);
+    if (x < cw) demosaic_px<CA, CB, 0>(m + x, S, R + x, G + x, B + x);
+    const float top = (float)(CRXFAST_RENDER_LUT_N - 1);
+    const float m0 = M[0], m1 = M[1], m2 = M[2], m3 = M[3], m4 = M[4], m5 = M[5], m6 = M[6], m7 = M[7], m8 = M[8];
+    for (int k = 0; k < cw; k++) { /* vectorizable: clip, matrix, clip, LUT index */
+        float r = std::min(std::max(R[k], 0.f), 1.f), g = std::min(std::max(G[k], 0.f), 1.f),
+              b = std::min(std::max(B[k], 0.f), 1.f);
+        float o0 = std::min(std::max(m0 * r + m1 * g + m2 * b, 0.f), 1.f);
+        float o1 = std::min(std::max(m3 * r + m4 * g + m5 * b, 0.f), 1.f);
+        float o2 = std::min(std::max(m6 * r + m7 * g + m8 * b, 0.f), 1.f);
+        I[3 * k] = (int32_t)(o0 * top + 0.5f);
+        I[3 * k + 1] = (int32_t)(o1 * top + 0.5f);
+        I[3 * k + 2] = (int32_t)(o2 * top + 0.5f);
+    }
+    for (int k = 0; k < 3 * cw; k++) dst[k] = lut[I[k]];
 }
 
 /* Renders output rows [r0, r1) (rows of the box). */
@@ -114,6 +109,8 @@ static void render_band(const RenderCtx &X, int r0, int r1)
     const ptrdiff_t S = n;
     std::vector<float> mos((size_t)(rows + 2 * RENDER_PAD) * n);
     std::vector<uint16_t> tmp((size_t)n);
+    std::vector<float> pr((size_t)X.cw), pg((size_t)X.cw), pb((size_t)X.cw);
+    std::vector<int32_t> pi((size_t)X.cw * 3);
     const int sxa = X.cx0 - RENDER_PAD; /* sensor column of mosaic column 0 */
     const int lo = std::min(n, std::max(0, X.wx0 - sxa));
     const int hi = std::max(lo, std::min(n, X.wx1 - sxa));
@@ -147,10 +144,10 @@ static void render_band(const RenderCtx &X, int r0, int r1)
         const float *m = &mos[(size_t)(y - r0 + RENDER_PAD) * n + RENDER_PAD];
         uint8_t *dst = X.out + (ptrdiff_t)y * X.ostride;
         const int ca = X.col[py][0], cb = X.col[py][1];
-        if (ca == 0) demosaic_row<0, 1>(m, S, X.cw, s0, X.mat, X.lut, dst);
-        else if (cb == 0) demosaic_row<1, 0>(m, S, X.cw, s0, X.mat, X.lut, dst);
-        else if (ca == 2) demosaic_row<2, 1>(m, S, X.cw, s0, X.mat, X.lut, dst);
-        else demosaic_row<1, 2>(m, S, X.cw, s0, X.mat, X.lut, dst);
+        if (ca == 0) demosaic_row<0, 1>(m, S, X.cw, s0, X.mat, X.lut, dst, pr.data(), pg.data(), pb.data(), pi.data());
+        else if (cb == 0) demosaic_row<1, 0>(m, S, X.cw, s0, X.mat, X.lut, dst, pr.data(), pg.data(), pb.data(), pi.data());
+        else if (ca == 2) demosaic_row<2, 1>(m, S, X.cw, s0, X.mat, X.lut, dst, pr.data(), pg.data(), pb.data(), pi.data());
+        else demosaic_row<1, 2>(m, S, X.cw, s0, X.mat, X.lut, dst, pr.data(), pg.data(), pb.data(), pi.data());
     }
 }
 
