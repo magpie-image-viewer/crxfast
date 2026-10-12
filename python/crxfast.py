@@ -33,6 +33,8 @@ IC_OK, IC_E_ARG, IC_E_NOMEM, IC_E_SMALL, IC_E_IO, IC_E_FORMAT, IC_E_DECODE, IC_E
     -7,
 )
 IC_U8, IC_U16, IC_F32 = 1, 2, 3  # ic_pixel
+
+
 def encode_jpeg(lib, rgb, quality=92, threads=0, restart_mcus=0):
     """Baseline 4:2:0 JPEG bytes of a uint8 (h, w, 3) array (rows may be strided, pixels contiguous), encoded in
     segments on several threads; see crxfast_encode_jpeg in crxfast.h. Needs a library that exports it."""
@@ -47,10 +49,30 @@ def encode_jpeg(lib, rgb, quality=92, threads=0, restart_mcus=0):
         lib.crxfast_free(buf)
 
 
+def viewpass(lib, rgb, flags=7, sigma=-1.0, sigma_cap=0.0, threads=0):
+    """Light denoise and sharpening pass, in place, on a uint8 (h, w, 3) array (rows may be strided, pixels
+    contiguous); returns the luma noise scale s that was used (sigma < 0 measures it, limited to sigma_cap when that
+    is > 0). See crxfast_viewpass in crxfast.h. Needs a library that exports it (hasattr(lib, 'crxfast_viewpass'))."""
+    if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.strides[2] != 1 or rgb.strides[1] != 3:
+        raise ValueError('rgb must be a uint8 array of shape (h, w, 3) with contiguous pixels')
+    im = IcImage(rgb.ctypes.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], IC_U8, IC_RGB8)
+    p = ViewpassParams(flags, threads, sigma, sigma_cap)
+    s = C.c_float(0)
+    _check(lib, lib.crxfast_viewpass(C.byref(im), C.byref(p), C.byref(s)))
+    return s.value
+
+
 IC_GREY, IC_RGB8, IC_CFA_RGGB = 1, 2, 3  # ic_layout
 META_NA = 1  # CRXFAST_META_NA: not an error, the file has no such data
-STRUCT_INFO, STRUCT_R5M2_META, STRUCT_RENDER_PARAMS, STRUCT_SHRINK_PARAMS = 1, 2, 3, 4  # enum crxfast_struct
+STRUCT_INFO, STRUCT_R5M2_META, STRUCT_RENDER_PARAMS, STRUCT_SHRINK_PARAMS, STRUCT_VIEWPASS_PARAMS = (
+    1,
+    2,
+    3,
+    4,
+    5,
+)  # enum crxfast_struct
 SHRINK_PARAMS_VERSION = 1  # CRXFAST_SHRINK_PARAMS_VERSION
+VIEWPASS_CHROMA, VIEWPASS_LUMA, VIEWPASS_SHARPEN = 1, 2, 4  # CRXFAST_VIEWPASS_* flags
 RENDER_LUT_N = 16384  # CRXFAST_RENDER_LUT_N
 
 
@@ -190,6 +212,17 @@ class ShrinkParams(C.Structure):
     ]
 
 
+class ViewpassParams(C.Structure):
+    """Mirror of crxfast_viewpass_params in crxfast/crxfast.h (field order and types must match)."""
+
+    _fields_ = [
+        ('flags', C.c_int32),
+        ('threads', C.c_int32),
+        ('sigma', C.c_float),
+        ('sigma_cap', C.c_float),
+    ]
+
+
 def library_names():
     if sys.platform == 'win32':
         return ['crxfast.dll', 'libcrxfast.dll']
@@ -267,6 +300,11 @@ def load(path=None):
     if hasattr(lib, 'crxfast_shrink_hf'):
         lib.crxfast_shrink_hf.restype = C.c_int32
         lib.crxfast_shrink_hf.argtypes = [C.POINTER(IcImage), C.POINTER(ShrinkParams), C.POINTER(IcImage)]
+    if hasattr(lib, 'crxfast_viewpass'):
+        lib.crxfast_viewpass.restype = C.c_int32
+        lib.crxfast_viewpass.argtypes = [C.POINTER(IcImage), C.POINTER(ViewpassParams), C.POINTER(C.c_float)]
+        if lib.crxfast_struct_size(STRUCT_VIEWPASS_PARAMS) != C.sizeof(ViewpassParams):
+            raise RuntimeError('%s: crxfast_viewpass_params size mismatch' % getattr(lib, '_name', 'crxfast'))
     if hasattr(lib, 'crxfast_encode_jpeg'):
         lib.crxfast_encode_jpeg.restype = C.c_int32
         lib.crxfast_encode_jpeg.argtypes = [
@@ -391,7 +429,13 @@ def shrink_hf(lib, mosaic, cfa_layout, origin, black, read_var, slope, strength=
         if a.dtype != np.uint16 or a.ndim != 2 or a.strides[1] != 2:
             raise ValueError('mosaic and out must be uint16 2-D arrays with contiguous rows')
     p = ShrinkParams()
-    p.version, p.cfa_layout, p.origin_x, p.origin_y, p.threads = SHRINK_PARAMS_VERSION, cfa_layout, origin[0], origin[1], threads
+    p.version, p.cfa_layout, p.origin_x, p.origin_y, p.threads = (
+        SHRINK_PARAMS_VERSION,
+        cfa_layout,
+        origin[0],
+        origin[1],
+        threads,
+    )
     p.black[:] = [float(v) for v in black]
     p.read_var[:] = [float(v) for v in read_var]
     p.slope, p.strength = float(slope), float(strength)

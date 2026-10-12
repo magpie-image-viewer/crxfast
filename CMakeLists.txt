@@ -131,7 +131,7 @@ endif()
 
 # ---------------------------------------------------------------- libcrxfast
 add_library(crxfast SHARED src/api.cpp src/bitstream.cpp src/ctmd.cpp src/header.cpp src/io.cpp src/linedec.cpp
-                              src/meta.cpp src/meta_tables.cpp src/plane.cpp src/qstep.cpp src/render.cpp src/shrink.cpp src/wavelet.cpp)
+                              src/meta.cpp src/meta_tables.cpp src/plane.cpp src/qstep.cpp src/render.cpp src/shrink.cpp src/viewpass.cpp src/wavelet.cpp)
 target_include_directories(crxfast PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_definitions(crxfast PRIVATE CRXFAST_BUILD_DLL)
 imgcore_library_defaults(crxfast)
@@ -208,6 +208,10 @@ if(CRXFAST_BUILD_TESTS)
     add_test(NAME test_shrink COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shrink.py")
     set_tests_properties(test_shrink PROPERTIES ENVIRONMENT "CRXFAST_LIB=$<TARGET_FILE:crxfast>"
                          SKIP_REGULAR_EXPRESSION "SKIP test_shrink")
+    # crxfast_viewpass against the numpy prototype's output (fixture tests/data/viewpass_fixture.npz)
+    add_test(NAME test_viewpass COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_viewpass.py")
+    set_tests_properties(test_viewpass PROPERTIES ENVIRONMENT "CRXFAST_LIB=$<TARGET_FILE:crxfast>"
+                         SKIP_REGULAR_EXPRESSION "SKIP test_viewpass")
     add_test(NAME test_jpeg COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jpeg.py")
     set_tests_properties(test_jpeg PROPERTIES ENVIRONMENT "CRXFAST_LIB=$<TARGET_FILE:crxfast>"
                          SKIP_REGULAR_EXPRESSION "SKIP test_jpeg")

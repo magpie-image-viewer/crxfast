@@ -87,7 +87,8 @@ enum crxfast_struct {
     CRXFAST_STRUCT_INFO = 1,
     CRXFAST_STRUCT_R5M2_META = 2,
     CRXFAST_STRUCT_RENDER_PARAMS = 3,
-    CRXFAST_STRUCT_SHRINK_PARAMS = 4
+    CRXFAST_STRUCT_SHRINK_PARAMS = 4,
+    CRXFAST_STRUCT_VIEWPASS_PARAMS = 5
 };
 
 /* CRXFAST_ABI_VERSION of the built library (2). */
@@ -191,6 +192,36 @@ typedef struct crxfast_render_params {
  * The output does not depend on threads. */
 CRXFAST_API ic_status crxfast_render(crxfast_handle *h, const ic_box *crop, const crxfast_render_params *p,
                                      ic_image *out);
+
+/* crxfast_viewpass flags. */
+#define CRXFAST_VIEWPASS_CHROMA 1 /* chroma noise reduction: guided filter of Cb and Cr with Y as guide */
+#define CRXFAST_VIEWPASS_LUMA 2 /* very light luma noise reduction, only where the noise scale is 3 or more */
+#define CRXFAST_VIEWPASS_SHARPEN 4 /* noise-cored unsharp mask on Y */
+
+/* Parameters of crxfast_viewpass (crxfast_struct_size(CRXFAST_STRUCT_VIEWPASS_PARAMS)). */
+typedef struct crxfast_viewpass_params {
+    int32_t flags; /* CRXFAST_VIEWPASS_* bits; 0 changes no pixel (the noise scale is still measured when
+                        * sigma < 0) */
+    int32_t threads; /* 0 = all cores, 1 = the calling thread only; the output does not depend on it */
+    float sigma; /* luma noise scale s in 8-bit output units (std of the flat mid tones); < 0 = measure it from
+                        * the frame (robust high-pass estimate of Y), which needs a frame with its high band: use
+                        * an ISO-based value for a pruned render */
+    float sigma_cap; /* upper limit of a measured s (a frame of mostly fine texture reads high); <= 0 = no limit.
+                        * Not applied to a given sigma */
+} crxfast_viewpass_params;
+
+/* Light denoise and sharpening pass on a finished IC_U8 IC_RGB8 image, in place (any stride), run before the JPEG
+ * encode. It works in JPEG full-range BT.601 YCbCr and has three steps, each switched by a flag:
+ *  - chroma: Cb and Cr are guided-filtered with Y as the guide at the 2 x 2 mean resolution (fast guided filter,
+ *    statistics on the 4 x 4 mean grid, box radius 1 where s < 5 and 2 where s >= 5, eps = (3 s)^2, a and b upsampled
+ *    bilinearly), then upsampled bilinearly to the full size;
+ *  - luma (only when s >= 3): self-guided filter of Y, radius 1, eps = s^2, blended with weight 0.25;
+ *  - sharpen: unsharp mask of Y, Gaussian sigma 0.8 (5 taps), amount 0.5, with the detail d cored as
+ *    d^3 / (d^2 + (2 s)^2).
+ * s is p->sigma, or measured when p->sigma < 0 (then limited to p->sigma_cap when that is > 0); if sigma_used is not
+ * NULL it receives the s that was used. Chroma needs an image of at least 4 x 4 pixels (smaller images skip it).
+ * Edges are replicated. Rows are processed in bands, so the call is not safe on two threads for the same image. */
+CRXFAST_API ic_status crxfast_viewpass(ic_image *rgb, const crxfast_viewpass_params *p, float *sigma_used);
 
 /* Optional export (absent from a library built without libjpeg, CRXFAST_JPEG=OFF): baseline JPEG of an IC_U8 IC_RGB8
  * image, 4:2:0, JFIF, quality 1..100 (libjpeg quality scale, standard tables, no optimized Huffman coding), the same
