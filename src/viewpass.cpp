@@ -701,22 +701,22 @@ static void tile_run(const Run &r, Scratch &S, const uint8_t *ringrec, int X0, i
             const float *u = wrow(S.Y.p, clampi(y - 1, 0, H - 1)) + (xa - xo), *c = wrow(S.Y.p, y) + (xa - xo),
                         *d = wrow(S.Y.p, clampi(y + 1, 0, H - 1)) + (xa - xo);
             float *a = wrow(S.Aw.p, y) + (xa - xo), *b = wrow(S.Bw.p, y) + (xa - xo);
-            /* sums in double, in the order of the prototype: down the three rows, then across three columns */
+            /* float separable 3 x 3 box sums: down the three rows, then across three columns */
             for (int k0 = 0; k0 < xb - xa; k0 += 64) {
                 const int kn = std::min(64, xb - xa - k0);
-                double c1[66], c2[66];
+                float c1[66], c2[66];
                 for (int t = 0; t < kn + 2; t++) {
                     const int k = k0 + t - 1;
                     const float vu = u[k], vc = c[k], vd = d[k];
-                    c1[t] = ((0.0 + (double)vu) + (double)vc) + (double)vd;
-                    c2[t] = ((0.0 + (double)(vu * vu)) + (double)(vc * vc)) + (double)(vd * vd);
+                    c1[t] = (vu + vc) + vd;
+                    c2[t] = (vu * vu + vc * vc) + vd * vd;
                 }
+                const float ninth = 1.0f / 9.0f;
                 for (int t = 0; t < kn; t++) {
                     const int k = k0 + t;
-                    const double t1 = ((0.0 + c1[t]) + c1[t + 1]) + c1[t + 2];
-                    const double t2 = ((0.0 + c2[t]) + c2[t + 1]) + c2[t + 2];
-                    const float mI = (float)(t1 / 9.0), m2 = (float)(t2 / 9.0);
-                    const float var = m2 - mI * mI;
+                    const float mI = ((c1[t] + c1[t + 1]) + c1[t + 2]) * ninth;
+                    const float m2 = ((c2[t] + c2[t + 1]) + c2[t + 2]) * ninth;
+                    const float var = std::max(m2 - mI * mI, 0.0f);
                     const float av = var / (var + eps);
                     a[k] = av;
                     b[k] = mI - av * mI;
@@ -734,16 +734,22 @@ static void tile_run(const Run &r, Scratch &S, const uint8_t *ringrec, int X0, i
                         *bd = wrow(S.Bw.p, rd) + (xa2 - xo);
             const float *yr = wrow(S.Y.p, y) + (xa2 - xo);
             float *o = wrow(S.Y2.p, y) + (xa2 - xo);
-            for (int k = 0; k < xb2 - xa2; k++) {
-                double ta = 0, tb = 0;
-                ta += (double)au[k - 1]; ta += (double)au[k]; ta += (double)au[k + 1];
-                tb += (double)bu[k - 1]; tb += (double)bu[k]; tb += (double)bu[k + 1];
-                ta += (double)ac[k - 1]; ta += (double)ac[k]; ta += (double)ac[k + 1];
-                tb += (double)bc[k - 1]; tb += (double)bc[k]; tb += (double)bc[k + 1];
-                ta += (double)ad[k - 1]; ta += (double)ad[k]; ta += (double)ad[k + 1];
-                tb += (double)bd[k - 1]; tb += (double)bd[k]; tb += (double)bd[k + 1];
-                const float q = (float)(ta / 9.0) * yr[k] + (float)(tb / 9.0);
-                o[k] = yr[k] + VP_LUMA_W * (q - yr[k]);
+            const int kn2 = xb2 - xa2;
+            for (int k0 = 0; k0 < kn2; k0 += 64) {
+                const int kn = std::min(64, kn2 - k0);
+                float va[66], vb[66];
+                for (int t = 0; t < kn + 2; t++) {
+                    const int k = k0 + t - 1;
+                    va[t] = (au[k] + ac[k]) + ad[k];
+                    vb[t] = (bu[k] + bc[k]) + bd[k];
+                }
+                for (int t = 0; t < kn; t++) {
+                    const int k = k0 + t;
+                    const float ma = ((va[t] + va[t + 1]) + va[t + 2]) * (1.0f / 9.0f);
+                    const float mb = ((vb[t] + vb[t + 1]) + vb[t + 2]) * (1.0f / 9.0f);
+                    const float q = ma * yr[k] + mb;
+                    o[k] = yr[k] + VP_LUMA_W * (q - yr[k]);
+                }
             }
             pad_cols(wrow(S.Y2.p, y), xo, X0 - n2, X1 + n2, W);
         }
