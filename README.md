@@ -52,7 +52,7 @@ Options:
 | `CRXFAST_LIBRAW_VERSION` | `0.22.1` | LibRaw release tag to download |
 | `CRXFAST_MARCH` | `native` (GCC/Clang), none (MSVC) | `-march` value, or `generic` for a portable build of the compiler's default target; with MSVC an `/arch:` value such as `AVX2` |
 | `CRXFAST_TOOLS` | `ON` | Build `crxbench` |
-| `CRXFAST_BUILD_TESTS` | `OFF` | Build and register `test_prune` and `test_cpu_opt` (run with `ctest`) |
+| `CRXFAST_BUILD_TESTS` | `OFF` | Build and register `test_prune` and `test_cpu_opt` and the Python tests (run with `ctest`) |
 | `FETCHCONTENT_BASE_DIR` | inside the build dir | Where the LibRaw download is kept (standard CMake option) |
 
 `crxfast_isa()` reports what the library was compiled for (`znver5`, `znver4`, `x86-64-v4`,
@@ -137,6 +137,15 @@ ic_status crxfast_r5m2_meta_path(const char *path, crxfast_r5m2_meta *meta);
   ExifTool; `crxfast_last_error()` has the reason. The value tables are generated from ExifTool's Canon tables by
   `tools/gen_meta_tables.pl` (see [NOTICE.md](NOTICE.md)); building needs neither Perl nor ExifTool. No new struct and no ABI change:
   the ABI version stays 2.
+
+- Shrink of the finest wavelet level: `crxfast_shrink_hf(in, params, out)` takes a decoded Bayer mosaic (a full decode
+  of a window, `IC_U16` `IC_CFA_RGGB`) and a `crxfast_shrink_params` (parameters version 1: CFA layout, mosaic origin,
+  per-plane black level and read variance, shot-noise slope `a`, strength `k`) and scales the three finest high bands
+  of each plane's 5/3 transform by a local Wiener gain from the noise model `a m + b` before the inverse. It is the
+  alternative to `CRXFAST_PRUNE_HF`, which zeroes those bands (`k` very large gives the same pixels to within
+  0.35 DN rms); a window decoded once serves the unshrunk and the shrunk reading. In place is allowed, the result does not
+  depend on `threads`. Check `crxfast_struct_size(CRXFAST_STRUCT_SHRINK_PARAMS)`; ABI version stays 2.
+  `tests/test_shrink.py` (ctest `test_shrink`) compares it with a numpy reference.
 
 Python:
 

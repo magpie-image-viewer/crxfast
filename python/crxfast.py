@@ -49,7 +49,8 @@ def encode_jpeg(lib, rgb, quality=92, threads=0, restart_mcus=0):
 
 IC_GREY, IC_RGB8, IC_CFA_RGGB = 1, 2, 3  # ic_layout
 META_NA = 1  # CRXFAST_META_NA: not an error, the file has no such data
-STRUCT_INFO, STRUCT_R5M2_META, STRUCT_RENDER_PARAMS = 1, 2, 3  # enum crxfast_struct
+STRUCT_INFO, STRUCT_R5M2_META, STRUCT_RENDER_PARAMS, STRUCT_SHRINK_PARAMS = 1, 2, 3, 4  # enum crxfast_struct
+SHRINK_PARAMS_VERSION = 1  # CRXFAST_SHRINK_PARAMS_VERSION
 RENDER_LUT_N = 16384  # CRXFAST_RENDER_LUT_N
 
 
@@ -172,6 +173,23 @@ class RenderParams(C.Structure):
     ]
 
 
+class ShrinkParams(C.Structure):
+    """Mirror of crxfast_shrink_params in crxfast/crxfast.h (field order and types must match)."""
+
+    _fields_ = [
+        ('version', C.c_int32),
+        ('cfa_layout', C.c_int32),
+        ('origin_x', C.c_int32),
+        ('origin_y', C.c_int32),
+        ('threads', C.c_int32),
+        ('reserved', C.c_int32),
+        ('black', C.c_float * 4),
+        ('read_var', C.c_float * 4),
+        ('slope', C.c_float),
+        ('strength', C.c_float),
+    ]
+
+
 def library_names():
     if sys.platform == 'win32':
         return ['crxfast.dll', 'libcrxfast.dll']
@@ -246,6 +264,9 @@ def load(path=None):
     if hasattr(lib, 'crxfast_render'):
         lib.crxfast_render.restype = C.c_int32
         lib.crxfast_render.argtypes = [C.c_void_p, C.POINTER(IcBox), C.POINTER(RenderParams), C.POINTER(IcImage)]
+    if hasattr(lib, 'crxfast_shrink_hf'):
+        lib.crxfast_shrink_hf.restype = C.c_int32
+        lib.crxfast_shrink_hf.argtypes = [C.POINTER(IcImage), C.POINTER(ShrinkParams), C.POINTER(IcImage)]
     if hasattr(lib, 'crxfast_encode_jpeg'):
         lib.crxfast_encode_jpeg.restype = C.c_int32
         lib.crxfast_encode_jpeg.argtypes = [
@@ -357,6 +378,24 @@ def render(lib, h, box, lut, black, white, wb, rgb_cam, plane_mask=15, threads=1
     p.lut = lut.ctypes.data
     im = IcImage(out.ctypes.data, x1 - x0, y1 - y0, out.strides[0], IC_U8, IC_RGB8)
     _check(lib, lib.crxfast_render(h, C.byref(IcBox(x0, y0, x1, y1)), C.byref(p), C.byref(im)))
+    return out
+
+
+def shrink_hf(lib, mosaic, cfa_layout, origin, black, read_var, slope, strength=1.0, threads=1, out=None):
+    """Noise-model shrink of the finest wavelet level of a decoded uint16 mosaic; see crxfast_shrink_hf in crxfast.h.
+    origin: sensor (x, y) of the mosaic's pixel (0, 0); black and read_var: 4 values in CRX plane order R, G1, G2, B;
+    slope: shot-noise slope; strength: k (1 = Wiener). out defaults to a new array; out=mosaic works in place."""
+    if out is None:
+        out = np.zeros_like(mosaic)
+    for a in (mosaic, out):
+        if a.dtype != np.uint16 or a.ndim != 2 or a.strides[1] != 2:
+            raise ValueError('mosaic and out must be uint16 2-D arrays with contiguous rows')
+    p = ShrinkParams()
+    p.version, p.cfa_layout, p.origin_x, p.origin_y, p.threads = SHRINK_PARAMS_VERSION, cfa_layout, origin[0], origin[1], threads
+    p.black[:] = [float(v) for v in black]
+    p.read_var[:] = [float(v) for v in read_var]
+    p.slope, p.strength = float(slope), float(strength)
+    _check(lib, lib.crxfast_shrink_hf(C.byref(_bayer(mosaic)), C.byref(p), C.byref(_bayer(out))))
     return out
 
 

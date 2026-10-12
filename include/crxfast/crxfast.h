@@ -83,7 +83,12 @@ typedef struct crxfast_info {
     int tiles_x, tiles_y;         /* CRX tile grid (1 x 1 for the R5 II) */
 } crxfast_info;
 
-enum crxfast_struct { CRXFAST_STRUCT_INFO = 1, CRXFAST_STRUCT_R5M2_META = 2, CRXFAST_STRUCT_RENDER_PARAMS = 3 };
+enum crxfast_struct {
+    CRXFAST_STRUCT_INFO = 1,
+    CRXFAST_STRUCT_R5M2_META = 2,
+    CRXFAST_STRUCT_RENDER_PARAMS = 3,
+    CRXFAST_STRUCT_SHRINK_PARAMS = 4
+};
 
 /* CRXFAST_ABI_VERSION of the built library (2). */
 CRXFAST_API int32_t crxfast_abi_version(void);
@@ -125,6 +130,41 @@ CRXFAST_API ic_status crxfast_decode_full(crxfast_handle *h, int32_t plane_mask,
 /* Plane rows produced by the last decode call: [rs, re) in plane coordinates. */
 CRXFAST_API ic_status crxfast_last_rows(const crxfast_handle *h, int32_t *rs, int32_t *re);
 
+/* Version of crxfast_shrink_params; crxfast_shrink_hf rejects another value. */
+#define CRXFAST_SHRINK_PARAMS_VERSION 1
+
+/* Parameters of crxfast_shrink_hf. Plane order is the CRX plane order (0 = R, 1 = G1, 2 = G2, 3 = B). The noise model of
+ * a sample of plane p with local level m (sample units above black[p]) is the variance slope * m + read_var[p]. */
+typedef struct crxfast_shrink_params {
+    int32_t version; /* CRXFAST_SHRINK_PARAMS_VERSION */
+    int32_t cfa_layout; /* cfa_layout of crxfast_info: which sensor phase holds which CRX plane */
+    int32_t origin_x; /* sensor x of mosaic pixel (0, 0); the 5/3 pairing follows the plane index, so */
+    int32_t origin_y; /* an odd start skips the first plane row / column (see below) */
+    int32_t threads; /* 0 = all cores, 1 = the calling thread only (the four planes run in parallel) */
+    int32_t reserved; /* 0 */
+    float black[4]; /* black level of R, G1, G2, B in sample units */
+    float read_var[4]; /* read-noise variance of R, G1, G2, B in sample units squared (the intercept b) */
+    float slope; /* shot-noise slope a, sample units squared per sample unit (>= 0) */
+    float strength; /* k of the gain: 1 = Wiener; 0 = no change; very large = the pruned decode (PRUNE_HF) */
+} crxfast_shrink_params;
+
+/* Shrinks the finest wavelet level (L0) of a decoded Bayer mosaic with a noise model (CRXFAST option alongside
+ * CRXFAST_PRUNE_HF: PRUNE_HF zeroes that level, this keeps what stands above the noise). Every CRX plane gets one
+ * level of the LeGall 5/3 transform that CRX codes (in floating point); every coefficient d of the three high bands
+ * HL, LH, HH is scaled by clip(1 - k * v * g / E, 0, 1), with v = slope * max(LL - black, 0) + read_var the noise
+ * variance of a plane sample, g the white-noise gain of the band (1.078125 for HL and LH, 2.25 for HH) and E the 3 x 3
+ * mean of d^2 (edges replicated); then the inverse transform. For k -> infinity every coefficient becomes 0: the
+ * pruned decode, to within the integer rounding of the codec (0.35 DN rms) when the input is a full decode. k = 0
+ * returns the input. The transform runs on the decoded mosaic, not inside the entropy decoder, so one full decode of
+ * a window serves both the unshrunk reading and the shrunk one.
+ * in: the mosaic, an IC_U16 IC_CFA_RGGB image, normally from crxfast_decode_window with planes 15 (a full decode).
+ * out: an IC_U16 IC_CFA_RGGB image of at least the same size; may be the same image as in. Pixels that the transform
+ * does not reach (an odd trailing plane row or column, the first plane row or column of a window that does not start
+ * on an even plane index) are copied unchanged. Results are rounded to the nearest integer and clipped to [0, 65535].
+ * The output does not depend on threads. IC_E_ARG for a bad argument, parameter version, cfa_layout, origin or noise
+ * parameter. */
+CRXFAST_API ic_status crxfast_shrink_hf(const ic_image *in, const crxfast_shrink_params *p, ic_image *out);
+
 /* Entries of the tone LUT of crxfast_render. */
 #define CRXFAST_RENDER_LUT_N 16384
 
@@ -132,11 +172,11 @@ CRXFAST_API ic_status crxfast_last_rows(const crxfast_handle *h, int32_t *rs, in
  * cfa_layout; black[] therefore is not the canon_black[] order of crxfast_info (that one is R, G, B, G). */
 typedef struct crxfast_render_params {
     int32_t plane_mask; /* 15 = full decode, 15 | CRXFAST_PRUNE_HF = pruned (the planes must all be selected) */
-    int32_t threads;    /* 0 = all cores, 1 = the calling thread only; used for the decode and for the render */
-    float black[4];     /* black level of R, G1, G2, B in sample units */
-    float white;        /* white (saturation) level in sample units, above every black[] */
-    float wb[3];        /* white balance multipliers of R, G, B (G = 1) */
-    float rgb_cam[9];   /* row-major 3 x 3: white-balanced camera RGB -> linear sRGB */
+    int32_t threads; /* 0 = all cores, 1 = the calling thread only; used for the decode and for the render */
+    float black[4]; /* black level of R, G1, G2, B in sample units */
+    float white; /* white (saturation) level in sample units, above every black[] */
+    float wb[3]; /* white balance multipliers of R, G, B (G = 1) */
+    float rgb_cam[9]; /* row-major 3 x 3: white-balanced camera RGB -> linear sRGB */
     const uint8_t *lut; /* CRXFAST_RENDER_LUT_N entries: linear [0, 1] -> 8 bit output value; exposure, highlight
                          * shoulder and gamma are baked in by the caller */
 } crxfast_render_params;

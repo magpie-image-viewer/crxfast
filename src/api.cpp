@@ -234,6 +234,7 @@ CRXFAST_API size_t crxfast_struct_size(int32_t id)
     case CRXFAST_STRUCT_INFO: return sizeof(crxfast_info);
     case CRXFAST_STRUCT_R5M2_META: return sizeof(crxfast_r5m2_meta);
     case CRXFAST_STRUCT_RENDER_PARAMS: return sizeof(crxfast_render_params);
+    case CRXFAST_STRUCT_SHRINK_PARAMS: return sizeof(crxfast_shrink_params);
     default: return 0;
     }
 }
@@ -422,6 +423,15 @@ CRXFAST_API ic_status crxfast_render(crxfast_handle *h, const ic_box *crop, cons
         decode_rows(h, rs, (wy1 + 32) / 2, wx0, wy0, wx1, wy1, p->plane_mask, threads, win.get(), ww);
         render_window(win.get(), ww, wx0, wy0, wx1, wy1, I.cfa_layout, x0, y0, x1 - x0, y1 - y0, *p, v.data, v.stride,
                       threads);
+        return IC_OK;
+    });
+}
+
+CRXFAST_API ic_status crxfast_shrink_hf(const ic_image *in, const crxfast_shrink_params *p, ic_image *out)
+{
+    return ic::api_guard([&]() -> ic_status {
+        ic::require(in && p && out, "invalid argument");
+        shrink_mosaic(in, *p, out);
         return IC_OK;
     });
 }
