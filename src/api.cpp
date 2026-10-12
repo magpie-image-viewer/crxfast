@@ -234,6 +234,7 @@ CRXFAST_API size_t crxfast_struct_size(int32_t id)
     case CRXFAST_STRUCT_INFO: return sizeof(crxfast_info);
     case CRXFAST_STRUCT_R5M2_META: return sizeof(crxfast_r5m2_meta);
     case CRXFAST_STRUCT_RENDER_PARAMS: return sizeof(crxfast_render_params);
+    case CRXFAST_STRUCT_VIEWPASS_PARAMS: return sizeof(crxfast_viewpass_params);
     default: return 0;
     }
 }
