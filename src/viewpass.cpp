@@ -16,7 +16,7 @@
  *   B (per tile): everything else, in per-thread buffers: Y with a halo, the guided coefficients of the chroma on
  *      the 4 x 4 grid, A and B on the half grid, the luma filter, the unsharp mask, the upsampled chroma and the RGB8
  *      rows. Stages are computed on the cells inside the image and padded by replication, which is what the clamped
- *      reads of the whole-plane version see. Box sums of the chroma statistics are accumulated in double.
+ *      reads of the whole-plane version see. Box sums of the chroma statistics are accumulated in float.
  *
  * Distributed under the GNU Lesser General Public License version 2.1 only (see LICENSE and NOTICE.md).
  */
@@ -55,7 +55,7 @@ const int VP_SW = (VP_TW + 2 * VP_YPAD + 15) & ~15;      /* Y window stride */
 const int VP_SH = VP_TH + 2 * VP_YPAD;                   /* Y window rows */
 const int VP_HS = (VP_TW / 2 + 8 + 7) & ~7;             /* half-grid window stride */
 const int VP_HR = VP_TH / 2 + 4;                         /* half-grid window rows */
-const int VP_QBAND = 32; /* rows of the quarter grid per band of the coefficient stages */
+const int VP_QBAND = 8; /* rows of the quarter grid per band of the coefficient stages (scratch rows VP_QBAND + 8) */
 
 static CRX_INLINE int clampi(int i, int lo, int hi) { return i < lo ? lo : (i > hi ? hi : i); }
 
@@ -485,96 +485,141 @@ struct Scratch {
     }
 };
 
-/* Box mean over (2 RR + 1)^2 for the rows [y0, y1) of a plane of the quarter grid (qw x qh cells, edges replicated),
- * summed in double. Row r of the source is at src + (r - sr0) * ss, row y of the result at dst + (y - dr0) * ds. hs
- * holds (y1 - y0 + 2 RR) * qw doubles, tmp qw + 2 RR floats. */
-template <int RR>
-static void box_rows_t(const float *src, ptrdiff_t ss, int sr0, float *dst, ptrdiff_t ds, int dr0, int y0, int y1,
-                       int qw, int qh, double *hs, float *tmp)
-{
-    const int ry0 = std::max(0, y0 - RR), ry1 = std::min(qh, y1 + RR);
-    const double norm = (double)((2 * RR + 1) * (2 * RR + 1));
-    for (int ry = ry0; ry < ry1; ry++) {
-        const float *s = src + (ptrdiff_t)(ry - sr0) * ss;
-        for (int k = 0; k < RR; k++) tmp[k] = s[0];
-        memcpy(tmp + RR, s, (size_t)qw * sizeof(float));
-        for (int k = 0; k < RR; k++) tmp[RR + qw + k] = s[qw - 1];
-        double *h = hs + (size_t)(ry - ry0) * (size_t)qw;
-        for (int i = 0; i < qw; i++) {
-            double a = (double)tmp[i];
-            for (int j = 1; j <= 2 * RR; j++) a += (double)tmp[i + j];
-            h[i] = a;
-        }
-    }
-    for (int y = y0; y < y1; y++) {
-        const double *hp[2 * RR + 1];
-        for (int j = -RR; j <= RR; j++) hp[j + RR] = hs + (size_t)(clampi(y + j, 0, qh - 1) - ry0) * (size_t)qw;
-        float *d = dst + (ptrdiff_t)(y - dr0) * ds;
-        for (int i = 0; i < qw; i++) {
-            double a = 0;
-            for (int j = 0; j <= 2 * RR; j++) a += hp[j][i];
-            d[i] = (float)(a / norm);
-        }
-    }
-}
-static void box_rows(int rr, const float *src, ptrdiff_t ss, int sr0, float *dst, ptrdiff_t ds, int dr0, int y0, int y1,
-                     int qw, int qh, double *hs, float *tmp)
-{
-    if (rr == 1) box_rows_t<1>(src, ss, sr0, dst, ds, dr0, y0, y1, qw, qh, hs, tmp);
-    else box_rows_t<2>(src, ss, sr0, dst, ds, dr0, y0, y1, qw, qh, hs, tmp);
-}
-
 /* Scratch of one worker of the quarter-grid stages (bands of VP_QBAND rows). */
 struct QScratch {
-    std::vector<double> hs;
-    std::vector<float> tmp, P, M, V2, MP, CV, ab[4];
+    std::vector<float> hs, tmp, ab[4];
     explicit QScratch(int qw)
     {
         const size_t rows = (size_t)VP_QBAND + 8;
         for (auto &v : ab) v.resize(rows * (size_t)qw);
-        hs.resize(rows * (size_t)qw);
-        tmp.resize((size_t)qw + 8);
-        P.resize(rows * (size_t)qw);
-        M.resize(rows * (size_t)qw);
-        V2.resize(rows * (size_t)qw);
-        MP.resize(rows * (size_t)qw);
-        CV.resize(rows * (size_t)qw);
+        hs.resize(6 * rows * (size_t)qw);
+        tmp.resize(6 * ((size_t)qw + 8));
     }
 };
 
-/* Guided filter of Cb and Cr by the 4 x 4 mean luma on the quarter grid, rows [y0, y1): the coefficients a, b. */
+/* Guided filter of Cb and Cr by the 4 x 4 mean luma on the quarter grid, rows [y0, y1): the coefficients a, b.
+ * One horizontal pass per row makes the six box sums (g, g g, cb, g cb, cr, g cr) from the padded row; one vertical
+ * pass adds them in chunks and finishes a, b in registers, so no statistics plane is stored. Cb and Cr share the
+ * sums of g. */
+template <int RR> static void chroma_stage1_t(const Run &r, QScratch &Z, int y0, int y1)
+{
+    const int qw = r.qw, qh = r.qh;
+    const int ry0 = std::max(0, y0 - RR), ry1 = std::min(qh, y1 + RR);
+    const float inv = 1.f / (float)((2 * RR + 1) * (2 * RR + 1));
+    const size_t plane = (size_t)(VP_QBAND + 8) * (size_t)qw;
+    const int pw = qw + 2 * RR;
+    float *hs[6], *pd[6];
+    for (int k = 0; k < 6; k++) {
+        hs[k] = Z.hs.data() + (size_t)k * plane;
+        pd[k] = Z.tmp.data() + (size_t)k * (size_t)(qw + 8);
+    }
+    const float *src[3] = {r.gs.get(), r.sb.get(), r.sr.get()};
+    /* pd: g, cb, cr padded; products g g, g cb, g cr padded */
+    float *pg = pd[0], *pb = pd[1], *pr = pd[2], *pgg = pd[3], *pgb = pd[4], *pgr = pd[5];
+    float *padded[3] = {pg, pb, pr};
+    for (int ry = ry0; ry < ry1; ry++) {
+        for (int c = 0; c < 3; c++) {
+            const float *s = src[c] + (size_t)ry * (size_t)qw;
+            float *p = padded[c];
+            for (int k = 0; k < RR; k++) p[k] = s[0];
+            memcpy(p + RR, s, (size_t)qw * sizeof(float));
+            for (int k = 0; k < RR; k++) p[RR + qw + k] = s[qw - 1];
+        }
+        for (int i = 0; i < pw; i++) {
+            pgg[i] = pg[i] * pg[i];
+            pgb[i] = pg[i] * pb[i];
+            pgr[i] = pg[i] * pr[i];
+        }
+        const float *in[6] = {pg, pgg, pb, pgb, pr, pgr};
+        const size_t ro = (size_t)(ry - ry0) * (size_t)qw;
+        for (int k = 0; k < 6; k++) {
+            const float *t = in[k];
+            float *h = hs[k] + ro;
+            for (int i = 0; i < qw; i++) {
+                float a = t[i];
+                for (int j = 1; j <= 2 * RR; j++) a += t[i + j];
+                h[i] = a;
+            }
+        }
+    }
+    const int CH = 128;
+    float acc[6][CH];
+    for (int y = y0; y < y1; y++) {
+        const float *rows[6][2 * RR + 1];
+        for (int j = -RR; j <= RR; j++) {
+            const size_t ro = (size_t)(clampi(y + j, 0, qh - 1) - ry0) * (size_t)qw;
+            for (int k = 0; k < 6; k++) rows[k][j + RR] = hs[k] + ro;
+        }
+        const size_t oo = (size_t)(y - y0) * (size_t)qw;
+        float *a0 = Z.ab[0].data() + oo, *b0 = Z.ab[1].data() + oo;
+        float *a1 = Z.ab[2].data() + oo, *b1 = Z.ab[3].data() + oo;
+        for (int x0 = 0; x0 < qw; x0 += CH) {
+            const int n = std::min(CH, qw - x0);
+            for (int k = 0; k < 6; k++) {
+                float *ak = acc[k];
+                const float *q0 = rows[k][0] + x0;
+                for (int i = 0; i < n; i++) ak[i] = q0[i];
+                for (int j = 1; j <= 2 * RR; j++) {
+                    const float *q = rows[k][j] + x0;
+                    for (int i = 0; i < n; i++) ak[i] += q[i];
+                }
+            }
+            for (int i = 0; i < n; i++) {
+                const float mI = acc[0][i] * inv;
+                const float var = acc[1][i] * inv - mI * mI;
+                const float den = var + r.eps_c;
+                const float mb = acc[2][i] * inv, mr = acc[4][i] * inv;
+                const float ab = (acc[3][i] * inv - mI * mb) / den;
+                const float ar = (acc[5][i] * inv - mI * mr) / den;
+                a0[x0 + i] = ab;
+                b0[x0 + i] = mb - ab * mI;
+                a1[x0 + i] = ar;
+                b1[x0 + i] = mr - ar * mI;
+            }
+        }
+    }
+}
 static void chroma_stage1(const Run &r, QScratch &Z, int y0, int y1)
 {
-    const int qw = r.qw, qh = r.qh, rr = r.cr, bh = y1 - y0;
-    const int ry0 = std::max(0, y0 - rr), ry1 = std::min(qh, y1 + rr);
-    const float *gs = r.gs.get();
-    const float *ssp[2] = {r.sb.get(), r.sr.get()};
-    float *mI = Z.M.data(), *var = Z.V2.data(), *P = Z.P.data(), *mp = Z.MP.data(), *cov = Z.CV.data();
-    double *hs = Z.hs.data();
+    if (r.cr == 1) chroma_stage1_t<1>(r, Z, y0, y1);
+    else chroma_stage1_t<2>(r, Z, y0, y1);
+}
+
+/* Box mean of the four coefficient planes ab[0..3] (rows [ya, ..) of the band, stride qw) for the rows [y0, y1), into
+ * the full planes dst[0..3] (stride qw): one horizontal pass per row, one chunked vertical pass. */
+template <int RR> static void chroma_box4_t(const Run &r, QScratch &Z, int ya, int y0, int y1, float *const dst[4])
+{
+    const int qw = r.qw, qh = r.qh;
+    const int ry0 = std::max(0, y0 - RR), ry1 = std::min(qh, y1 + RR);
+    const float inv = 1.f / (float)((2 * RR + 1) * (2 * RR + 1));
+    const size_t plane = (size_t)(VP_QBAND + 8) * (size_t)qw;
+    float *hs[4];
+    for (int k = 0; k < 4; k++) hs[k] = Z.hs.data() + (size_t)k * plane;
     float *tmp = Z.tmp.data();
-    box_rows(rr, gs, qw, 0, mI, qw, y0, y0, y1, qw, qh, hs, tmp);
-    for (int ry = ry0; ry < ry1; ry++) {
-        const float *g = gs + (size_t)ry * (size_t)qw;
-        float *o = P + (size_t)(ry - ry0) * (size_t)qw;
-        for (int x = 0; x < qw; x++) o[x] = g[x] * g[x];
-    }
-    box_rows(rr, P, qw, ry0, var, qw, y0, y0, y1, qw, qh, hs, tmp);
-    for (size_t i = 0; i < (size_t)bh * (size_t)qw; i++) var[i] = var[i] - mI[i] * mI[i];
-    for (int c = 0; c < 2; c++) {
-        box_rows(rr, ssp[c], qw, 0, mp, qw, y0, y0, y1, qw, qh, hs, tmp);
-        for (int ry = ry0; ry < ry1; ry++) {
-            const float *g = gs + (size_t)ry * (size_t)qw;
-            const float *sv = ssp[c] + (size_t)ry * (size_t)qw;
-            float *o = P + (size_t)(ry - ry0) * (size_t)qw;
-            for (int x = 0; x < qw; x++) o[x] = g[x] * sv[x];
+    for (int ry = ry0; ry < ry1; ry++)
+        for (int k = 0; k < 4; k++) {
+            const float *s = Z.ab[k].data() + (size_t)(ry - ya) * (size_t)qw;
+            for (int j = 0; j < RR; j++) tmp[j] = s[0];
+            memcpy(tmp + RR, s, (size_t)qw * sizeof(float));
+            for (int j = 0; j < RR; j++) tmp[RR + qw + j] = s[qw - 1];
+            float *h = hs[k] + (size_t)(ry - ry0) * (size_t)qw;
+            for (int i = 0; i < qw; i++) {
+                float a = tmp[i];
+                for (int j = 1; j <= 2 * RR; j++) a += tmp[i + j];
+                h[i] = a;
+            }
         }
-        box_rows(rr, P, qw, ry0, cov, qw, y0, y0, y1, qw, qh, hs, tmp);
-        float *a = Z.ab[2 * c].data(), *b = Z.ab[2 * c + 1].data();
-        for (size_t i = 0; i < (size_t)bh * (size_t)qw; i++) {
-            const float cv = cov[i] - mI[i] * mp[i];
-            const float av = cv / (var[i] + r.eps_c);
-            a[i] = av;
-            b[i] = mp[i] - av * mI[i];
+    for (int y = y0; y < y1; y++) {
+        for (int k = 0; k < 4; k++) {
+            const float *rows[2 * RR + 1];
+            for (int j = -RR; j <= RR; j++)
+                rows[j + RR] = hs[k] + (size_t)(clampi(y + j, 0, qh - 1) - ry0) * (size_t)qw;
+            float *d = dst[k] + (size_t)y * (size_t)qw;
+            for (int i = 0; i < qw; i++) {
+                float a = rows[0][i];
+                for (int j = 1; j <= 2 * RR; j++) a += rows[j][i];
+                d[i] = a * inv;
+            }
         }
     }
 }
@@ -584,11 +629,9 @@ static void chroma_band(const Run &r, QScratch &Z, int y0, int y1)
 {
     const int ya = std::max(0, y0 - r.cr), yb = std::min(r.qh, y1 + r.cr);
     chroma_stage1(r, Z, ya, yb);
-    for (int c = 0; c < 2; c++) {
-        box_rows(r.cr, Z.ab[2 * c].data(), r.qw, ya, r.pA[c], r.qw, 0, y0, y1, r.qw, r.qh, Z.hs.data(), Z.tmp.data());
-        box_rows(r.cr, Z.ab[2 * c + 1].data(), r.qw, ya, r.pB[c], r.qw, 0, y0, y1, r.qw, r.qh, Z.hs.data(),
-                 Z.tmp.data());
-    }
+    float *dst[4] = {r.pA[0], r.pB[0], r.pA[1], r.pB[1]};
+    if (r.cr == 1) chroma_box4_t<1>(r, Z, ya, y0, y1, dst);
+    else chroma_box4_t<2>(r, Z, ya, y0, y1, dst);
 }
 
 /* The chroma guided filter on the tile: fills qc[0], qc[1] with q = A Y + B at the half cells [hxa, hxb] x [hya, hyb]
