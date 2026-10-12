@@ -74,6 +74,20 @@
 #define _min(a, b) ((a) < (b) ? (a) : (b))
 #define _constrain(x, l, u) ((x) < (l) ? (l) : ((x) > (u) ? (u) : (x)))
 
+/* cpucheck.cpp (compiled without the target ISA flags): NULL when this CPU can run the library, else the message
+ * (missing features, rebuild advice). Computed once. */
+extern "C" const char *crx_cpu_error(void);
+
+/* ic::api_guard after the CPU check: an export fails with CRXFAST_E_CPU before any code built for the target ISA runs. */
+template <class F> ic_status crx_api(F &&f) noexcept
+{
+    if (const char *m = crx_cpu_error()) {
+        ic::set_error(m);
+        return (ic_status)CRXFAST_E_CPU;
+    }
+    return ic::api_guard(static_cast<F &&>(f));
+}
+
 namespace crx {
 
 /* ---- portable bit helpers */

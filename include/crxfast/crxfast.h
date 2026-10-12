@@ -104,6 +104,16 @@ CRXFAST_API const char *crxfast_version(void);
  * "arm64", "generic"). */
 CRXFAST_API const char *crxfast_isa(void);
 
+/* Status of every call (other than the getters above and crxfast_close) when this CPU lacks an instruction set the
+ * library was compiled for (a -march=native build moved to an older CPU): CRXFAST_E_CPU, a code outside the ic_status
+ * enum, with the missing features and the rebuild advice in crxfast_last_error(). The check runs before any code
+ * compiled for the target ISA, so the call fails instead of raising SIGILL. */
+#define CRXFAST_E_CPU (-100)
+/* The same check on its own: IC_OK (0) when this CPU can run the library, else CRXFAST_E_CPU with the message in
+ * crxfast_last_error(). A binding calls it once after loading the library. The environment variable
+ * CRXFAST_TEST_CPU_FAIL=1 (any non-empty value except 0) makes it fail, for tests. */
+CRXFAST_API ic_status crxfast_check_cpu(void);
+
 /* Opens a CR3 file: parses the container with LibRaw and reads the CRX mdat header. On success *out is the handle
  * (release it with crxfast_close); on failure *out is NULL. */
 CRXFAST_API ic_status crxfast_open(const char *path, crxfast_handle **out);
