@@ -351,6 +351,8 @@ struct ImageDesc {
     int hdrTileWidth, hdrTileHeight;
     std::vector<TileDesc> tiles;
 };
+/* ---- noise-model shrink of the finest level (shrink.cpp) */
+void shrink_mosaic(const ic_image *in, const crxfast_shrink_params &p, ic_image *out);
 
 } // namespace crx
 
@@ -453,7 +455,8 @@ int runPlane(PlaneJob *J, bool prefetch, int x0, int y0, int x1, int y1, uint16_
 
 /* ---- render (render.cpp) */
 void render_window(const uint16_t *win, ptrdiff_t wstride, int wx0, int wy0, int wx1, int wy1, int cfa_layout, int cx0,
-                   int cy0, int cw, int ch, const crxfast_render_params &p, uint8_t *out, ptrdiff_t ostride, int threads);
+                   int cy0, int cw, int ch, const crxfast_render_params &p, uint8_t *out, ptrdiff_t ostride,
+                   int threads);
 
 /* ---- CTMD CameraInfo (ctmd.cpp) */
 int block_of_fd(crx_fd fd, uint8_t *buf, int cap, int *big_endian);
