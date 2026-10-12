@@ -13,7 +13,10 @@
 #                   library is tuned for the machine that builds it. "generic" (or an empty value)
 #                   gives a portable build for the compiler's default target; znver5, znver4,
 #                   x86-64-v3 and so on select a specific CPU. With MSVC the value is passed as
-#                   /arch: (AVX2, AVX512), and nothing is passed by default.
+#                   /arch: (AVX2, AVX512; x86-64-v3 and x86-64-v4 map to them), and nothing is passed by default.
+#                   x86-64-v3 (AVX2, BMI2, FMA) runs on Intel Skylake and AMD Zen 1 and later. A library built
+#                   for a newer ISA than the running CPU answers every call with the error CRXFAST_E_CPU
+#                   instead of crashing (src/cpucheck.cpp).
 #   CRXFAST_JPEG    export crxfast_encode_jpeg (threaded baseline JPEG encode with libjpeg-turbo); default ON when
 #                   find_package(JPEG) finds a libjpeg (libjpeg-turbo recommended). Without it the export is absent
 #                   and nothing else changes. Windows: vcpkg install libjpeg-turbo, -DCMAKE_TOOLCHAIN_FILE=<vcpkg>.
@@ -86,10 +89,14 @@ if(WIN32)
   target_compile_definitions(crxfast_libraw PUBLIC LIBRAW_NODLL WIN32 _CRT_SECURE_NO_WARNINGS)
   target_link_libraries(crxfast_libraw PUBLIC ws2_32)
 endif()
+# No FMA contraction in LibRaw either (the render and the decode must round like the numpy references).
 if(MSVC)
-  target_compile_options(crxfast_libraw PRIVATE /O2 /EHsc /W0)
+  target_compile_options(crxfast_libraw PRIVATE /O2 /EHsc /W0 /fp:precise)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")  # clang-cl maps /fp:precise to -ffp-contract=on
+    target_compile_options(crxfast_libraw PRIVATE /clang:-ffp-contract=off)
+  endif()
 else()
-  target_compile_options(crxfast_libraw PRIVATE -O2 -w)
+  target_compile_options(crxfast_libraw PRIVATE -O2 -w -ffp-contract=off)
 endif()
 if(NOT WIN32)
   target_link_libraries(crxfast_libraw PUBLIC m)
@@ -111,7 +118,14 @@ endif()
 set(CRXFAST_ARCH_FLAGS "")
 if(CRXFAST_MARCH AND NOT CRXFAST_MARCH STREQUAL "generic")
   if(MSVC)
-    set(CRXFAST_ARCH_FLAGS "/arch:${CRXFAST_MARCH}")
+    # the GCC/Clang levels map to the nearest /arch value, so one -DCRXFAST_MARCH=x86-64-v3 builds everywhere
+    set(_crx_msvc_arch "${CRXFAST_MARCH}")
+    if(CRXFAST_MARCH STREQUAL "x86-64-v3")
+      set(_crx_msvc_arch "AVX2")
+    elseif(CRXFAST_MARCH STREQUAL "x86-64-v4")
+      set(_crx_msvc_arch "AVX512")
+    endif()
+    set(CRXFAST_ARCH_FLAGS "/arch:${_crx_msvc_arch}")
   else()
     set(CRXFAST_ARCH_FLAGS "-march=${CRXFAST_MARCH}")
   endif()
@@ -131,7 +145,8 @@ endif()
 
 # ---------------------------------------------------------------- libcrxfast
 add_library(crxfast SHARED src/api.cpp src/bitstream.cpp src/ctmd.cpp src/header.cpp src/io.cpp src/linedec.cpp
-                              src/meta.cpp src/meta_tables.cpp src/plane.cpp src/qstep.cpp src/render.cpp src/shrink.cpp src/viewpass.cpp src/wavelet.cpp)
+                              src/meta.cpp src/meta_tables.cpp src/plane.cpp src/qstep.cpp src/render.cpp src/shrink.cpp src/viewpass.cpp src/wavelet.cpp
+                              src/isa_probe.cpp src/cpucheck.cpp)
 target_include_directories(crxfast PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_definitions(crxfast PRIVATE CRXFAST_BUILD_DLL)
 imgcore_library_defaults(crxfast)
@@ -143,10 +158,17 @@ if(CRXFAST_JPEG_ACTIVE)
   target_link_libraries(crxfast PRIVATE JPEG::JPEG)
   message(STATUS "crxfast: crxfast_encode_jpeg with ${JPEG_LIBRARIES}")
 endif()
+# The target ISA flags go to every source except cpucheck.cpp, the run-time CPU check, which has to run on a CPU
+# that lacks the target ISA (isa_probe.cpp keeps the flags: it reports what the build was compiled for).
+get_target_property(_crx_sources crxfast SOURCES)
+list(REMOVE_ITEM _crx_sources "src/cpucheck.cpp")
+if(CRXFAST_ARCH_FLAGS)
+  set_source_files_properties(${_crx_sources} PROPERTIES COMPILE_OPTIONS "${CRXFAST_ARCH_FLAGS}")
+endif()
 if(MSVC)
-  target_compile_options(crxfast PRIVATE /O2 /EHsc ${CRXFAST_ARCH_FLAGS})
+  target_compile_options(crxfast PRIVATE /O2 /EHsc)
 else()
-  target_compile_options(crxfast PRIVATE -O3 ${CRXFAST_ARCH_FLAGS})
+  target_compile_options(crxfast PRIVATE -O3)
   if(NOT APPLE)
     # keep the statically linked LibRaw out of the exported symbol table
     target_link_options(crxfast PRIVATE "LINKER:--exclude-libs,ALL")
@@ -212,6 +234,9 @@ if(CRXFAST_BUILD_TESTS)
     add_test(NAME test_viewpass COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_viewpass.py")
     set_tests_properties(test_viewpass PROPERTIES ENVIRONMENT "CRXFAST_LIB=$<TARGET_FILE:crxfast>"
                          SKIP_REGULAR_EXPRESSION "SKIP test_viewpass")
+    # the run-time CPU check: passes here, and the forced failure (CRXFAST_TEST_CPU_FAIL) names the rebuild advice
+    add_test(NAME test_cpu_check COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpu_check.py")
+    set_tests_properties(test_cpu_check PROPERTIES ENVIRONMENT "CRXFAST_LIB=$<TARGET_FILE:crxfast>")
     add_test(NAME test_jpeg COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jpeg.py")
     set_tests_properties(test_jpeg PROPERTIES ENVIRONMENT "CRXFAST_LIB=$<TARGET_FILE:crxfast>"
                          SKIP_REGULAR_EXPRESSION "SKIP test_jpeg")

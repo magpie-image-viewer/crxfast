@@ -991,7 +991,7 @@ extern "C" {
 
 CRXFAST_API ic_status crxfast_viewpass(ic_image *rgb, const crxfast_viewpass_params *p, float *sigma_used)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         ic::require(rgb && rgb->data && p, "invalid argument");
         ic::require(rgb->pixel == IC_U8 && rgb->layout == IC_RGB8, "viewpass needs an IC_U8 IC_RGB8 image");
         ic::require(rgb->width > 0 && rgb->height > 0, "image size must be positive");

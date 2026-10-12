@@ -893,7 +893,7 @@ extern "C" {
 
 CRXFAST_API ic_status crxfast_read_meta(const crxfast_handle *h, int32_t flags, char *buf, int32_t cap, int32_t *length)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         if (length) *length = 0;
         ic::require(h != nullptr, "invalid argument");
         crx::check_args(flags, buf, cap);
@@ -905,7 +905,7 @@ CRXFAST_API ic_status crxfast_read_meta(const crxfast_handle *h, int32_t flags, 
 CRXFAST_API ic_status crxfast_read_meta_buf(const uint8_t *head, size_t n, int32_t flags, char *buf, int32_t cap,
                                             int32_t *length)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         if (length) *length = 0;
         ic::require(head != nullptr || n == 0, "invalid argument");
         crx::check_args(flags, buf, cap);
@@ -916,7 +916,7 @@ CRXFAST_API ic_status crxfast_read_meta_buf(const uint8_t *head, size_t n, int32
 
 CRXFAST_API ic_status crxfast_read_meta_path(const char *path, int32_t flags, char *buf, int32_t cap, int32_t *length)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         if (length) *length = 0;
         crx::check_args(flags, buf, cap);
         return with_path(path, [&](crx_fd fd) {

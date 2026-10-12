@@ -273,7 +273,7 @@ extern "C" {
 CRXFAST_API ic_status crxfast_encode_jpeg(const ic_image *img, int32_t quality, int32_t threads, int32_t restart_mcus,
                                           uint8_t **out, size_t *out_size)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         using namespace crx;
         ic::require(img && img->data && out && out_size, "invalid argument");
         *out = nullptr;

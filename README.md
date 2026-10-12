@@ -50,10 +50,23 @@ Options:
 |---|---|---|
 | `LIBRAW_DIR` | empty | Compile this LibRaw source tree (0.21 or newer) instead of downloading the release |
 | `CRXFAST_LIBRAW_VERSION` | `0.22.1` | LibRaw release tag to download |
-| `CRXFAST_MARCH` | `native` (GCC/Clang), none (MSVC) | `-march` value, or `generic` for a portable build of the compiler's default target; with MSVC an `/arch:` value such as `AVX2` |
+| `CRXFAST_MARCH` | `native` (GCC/Clang), none (MSVC) | `-march` value (`x86-64-v3` for a library that runs on Intel Skylake and AMD Zen 1 and later), or `generic` for a portable build of the compiler's default target; with MSVC an `/arch:` value such as `AVX2` (`x86-64-v3` and `x86-64-v4` map to `AVX2` and `AVX512`) |
 | `CRXFAST_TOOLS` | `ON` | Build `crxbench` |
 | `CRXFAST_BUILD_TESTS` | `OFF` | Build and register `test_prune` and `test_cpu_opt` and the Python tests (run with `ctest`) |
 | `FETCHCONTENT_BASE_DIR` | inside the build dir | Where the LibRaw download is kept (standard CMake option) |
+
+**The default build runs only on the class of CPU that built it.** `-march=native` lets the compiler use every
+instruction the building CPU has (AVX-512 on a Zen 4 or Zen 5, for instance), so a library built on one machine can
+fail on an older or smaller CPU. For a library you copy to other machines build with `-DCRXFAST_MARCH=x86-64-v3`
+(AVX2, BMI2, FMA: Intel Skylake and AMD Zen 1 and later, about the same speed) or `generic` (any x86-64 CPU).
+A library whose ISA the running CPU lacks does not crash: `src/cpucheck.cpp` (the one file compiled without the
+target flags) compares the ISA of the build with the CPU at load time (a message on stderr from GCC and Clang
+builds) and at every call, and each call except `crxfast_close` and the getters of a handle returns
+`CRXFAST_E_CPU` (-100) with the message `this crxfast build needs AVX-512 (avx512f ...) which this CPU lacks;
+rebuild with CRXFAST_MARCH=x86-64-v3 or native on this machine` in `crxfast_last_error()`. `crxfast_check_cpu()` runs
+the check alone. The environment variable `CRXFAST_TEST_CPU_FAIL=1` forces the failure (for tests; `ctest` runs
+`test_cpu_check`). The Windows (MSVC) check uses CPUID and tests only the instruction sets `/arch:AVX2` and
+`/arch:AVX512` emit; on other CPU architectures there is nothing to check.
 
 `crxfast_isa()` reports what the library was compiled for (`znver5`, `znver4`, `x86-64-v4`,
 `x86-64-v3`, `arm64` or `generic`). The hot loop is scalar integer code, so the target only buys a

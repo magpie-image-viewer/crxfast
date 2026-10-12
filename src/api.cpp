@@ -242,6 +242,11 @@ CRXFAST_API size_t crxfast_struct_size(int32_t id)
 
 CRXFAST_API const char *crxfast_last_error(void) { return ic::last_error(); }
 
+CRXFAST_API ic_status crxfast_check_cpu(void)
+{
+    return crx_api([&]() -> ic_status { return IC_OK; });
+}
+
 CRXFAST_API const char *crxfast_isa(void)
 {
 #if defined(CRXFAST_ISA)
@@ -266,7 +271,7 @@ CRXFAST_API const char *crxfast_isa(void)
 CRXFAST_API ic_status crxfast_get_camera_info(const crxfast_handle *h, uint8_t *buf, int32_t cap, int32_t *length,
                                               int32_t *big_endian)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         if (length) *length = 0;
         ic::require(h && !(cap > 0 && !buf), "invalid argument");
         if (!is_r5m2_model(h->model)) return (ic_status)CRXFAST_META_NA;
@@ -276,7 +281,7 @@ CRXFAST_API ic_status crxfast_get_camera_info(const crxfast_handle *h, uint8_t *
 
 CRXFAST_API ic_status crxfast_get_r5m2_meta(const crxfast_handle *h, crxfast_r5m2_meta *meta)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         ic::require(h && meta, "invalid argument");
         if (!is_r5m2_model(h->model)) return (ic_status)CRXFAST_META_NA;
         return ctmd_status(meta_of_fd(h->fd, meta));
@@ -286,7 +291,7 @@ CRXFAST_API ic_status crxfast_get_r5m2_meta(const crxfast_handle *h, crxfast_r5m
 CRXFAST_API ic_status crxfast_camera_info_path(const char *path, uint8_t *buf, int32_t cap, int32_t *length,
                                                int32_t *big_endian)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         if (length) *length = 0;
         ic::require(!(cap > 0 && !buf), "invalid argument");
         return with_path(path, [&](crx_fd fd) { return camera_info_of(fd, buf, cap, length, big_endian); });
@@ -295,7 +300,7 @@ CRXFAST_API ic_status crxfast_camera_info_path(const char *path, uint8_t *buf, i
 
 CRXFAST_API ic_status crxfast_r5m2_meta_path(const char *path, crxfast_r5m2_meta *meta)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         ic::require(meta != nullptr, "invalid argument");
         return with_path(path, [&](crx_fd fd) { return ctmd_status(meta_of_fd(fd, meta)); });
     });
@@ -304,7 +309,7 @@ CRXFAST_API ic_status crxfast_r5m2_meta_path(const char *path, crxfast_r5m2_meta
 CRXFAST_API ic_status crxfast_open(const char *path, crxfast_handle **out)
 {
     if (out) *out = nullptr;
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         ic::require(path && out, "invalid argument");
         std::unique_ptr<crxfast_handle, void (*)(crxfast_handle *)> h(new crxfast_handle(), crxfast_close);
         h->fd = CRX_BADFD;
@@ -346,7 +351,7 @@ CRXFAST_API void crxfast_close(crxfast_handle *h)
 
 CRXFAST_API ic_status crxfast_get_info(const crxfast_handle *h, crxfast_info *info)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         ic::require(h && info, "invalid argument");
         *info = h->info;
         return IC_OK;
@@ -355,7 +360,7 @@ CRXFAST_API ic_status crxfast_get_info(const crxfast_handle *h, crxfast_info *in
 
 CRXFAST_API ic_status crxfast_last_rows(const crxfast_handle *h, int32_t *rs, int32_t *re)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         ic::require(h != nullptr, "invalid argument");
         if (rs) *rs = h->last_rs;
         if (re) *re = h->last_re;
@@ -366,7 +371,7 @@ CRXFAST_API ic_status crxfast_last_rows(const crxfast_handle *h, int32_t *rs, in
 CRXFAST_API ic_status crxfast_decode_window(crxfast_handle *h, const ic_box *win, int32_t plane_mask, int32_t threads,
                                             int32_t guard, ic_image *out)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         ic::require(h && win && out, "invalid argument");
         if (guard <= 0) guard = 32;
         const crxfast_info &I = h->info;
@@ -386,7 +391,7 @@ CRXFAST_API ic_status crxfast_decode_window(crxfast_handle *h, const ic_box *win
 
 CRXFAST_API ic_status crxfast_decode_full(crxfast_handle *h, int32_t plane_mask, int32_t threads, ic_image *out)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         ic::require(h && out, "invalid argument");
         const crxfast_info &I = h->info;
         int stride = 0;
@@ -400,7 +405,7 @@ CRXFAST_API ic_status crxfast_decode_full(crxfast_handle *h, int32_t plane_mask,
 CRXFAST_API ic_status crxfast_render(crxfast_handle *h, const ic_box *crop, const crxfast_render_params *p,
                                      ic_image *out)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         ic::require(h && crop && p && out && p->lut, "invalid argument");
         const crxfast_info &I = h->info;
         const int x0 = crop->x0, y0 = crop->y0, x1 = crop->x1, y1 = crop->y1;
@@ -430,7 +435,7 @@ CRXFAST_API ic_status crxfast_render(crxfast_handle *h, const ic_box *crop, cons
 
 CRXFAST_API ic_status crxfast_shrink_hf(const ic_image *in, const crxfast_shrink_params *p, ic_image *out)
 {
-    return ic::api_guard([&]() -> ic_status {
+    return crx_api([&]() -> ic_status {
         ic::require(in && p && out, "invalid argument");
         shrink_mosaic(in, *p, out);
         return IC_OK;
