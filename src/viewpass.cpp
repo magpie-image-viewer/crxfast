@@ -192,9 +192,8 @@ static BlockPool &block_pool()
 }
 
 /* An array of n T from the pool (uninitialised, 64-byte aligned); returned to the pool by reset() or the destructor. */
-template <class T>
-class PoolBuf {
-public:
+template <class T> class PoolBuf {
+  public:
     PoolBuf() = default;
     PoolBuf(const PoolBuf &) = delete;
     PoolBuf &operator=(const PoolBuf &) = delete;
@@ -212,7 +211,7 @@ public:
     }
     T *get() const { return p_; }
 
-private:
+  private:
     BlockPool::Block blk_{nullptr, 0};
     T *p_ = nullptr;
 };
@@ -234,14 +233,14 @@ struct Run {
     ptrdiff_t stride = 0;
     int W = 0, H = 0, nx = 0, ny = 0;
     bool chroma = false, luma = false, sharpen = false, ypath = false;
-    int ring = 0;       /* radius of the pixel ring copied around every tile */
+    int ring = 0; /* radius of the pixel ring copied around every tile */
     int hw = 0, hh = 0; /* half grid */
     int qw = 0, qh = 0; /* 4 x 4 mean grid */
-    int cr = 1;         /* chroma box radius */
+    int cr = 1; /* chroma box radius */
     float eps_c = 0.f, eps_l = 0.f, core = 0.f;
     float taps[5] = {0, 0, 0, 0, 0};
     PoolBuf<float> gs, sb, sr; /* the 4 x 4 mean grid of Y, Cb, Cr */
-    PoolBuf<float> cq;               /* quarter-grid boxed chroma coefficients A, B per channel */
+    PoolBuf<float> cq; /* quarter-grid boxed chroma coefficients A, B per channel */
     float *pA[2] = {nullptr, nullptr}, *pB[2] = {nullptr, nullptr};
     PoolBuf<uint8_t> ringbuf;
     size_t ringsz = 0;
@@ -377,12 +376,12 @@ static void noise_tile(const Run &r, float *res, int rowlen, float *T, uint32_t 
  * histogram per worker; when have_hist is false it is filled here. Returns false when there is no value. */
 template <class F>
 static bool median_sel(const float *res, int nrows, int rowlen, int threads, int nworkers, F xf, double &out,
-                       std::vector<std::vector<uint32_t>> &hist, bool have_hist)
+                       uint32_t *hist, bool have_hist)
 {
     const int BLK = 256;
     if (!have_hist)
         ic::parallel_for(threads, nrows, [&](int i, int wi) {
-            uint32_t *h = hist[(size_t)wi].data();
+            uint32_t *h = hist + (size_t)wi * VP_HN;
             const float *p = res + (size_t)i * (size_t)rowlen;
             float t[BLK];
             for (int k0 = 0; k0 < rowlen; k0 += BLK) {
@@ -395,7 +394,7 @@ static bool median_sel(const float *res, int nrows, int rowlen, int threads, int
     std::vector<uint64_t> tot(VP_HN, 0);
     uint64_t n = 0;
     for (int w = 0; w < nworkers; w++) {
-        const uint32_t *h = hist[(size_t)w].data();
+        const uint32_t *h = hist + (size_t)w * VP_HN;
         for (int b = 0; b < VP_HN; b++) tot[(size_t)b] += h[b];
     }
     for (int b = 0; b < VP_HN; b++) n += tot[(size_t)b];
@@ -417,6 +416,7 @@ static bool median_sel(const float *res, int nrows, int rowlen, int threads, int
     }
     const uint32_t ubl = (uint32_t)bl, span = (uint32_t)(bm - bl);
     std::vector<std::vector<float>> got((size_t)nworkers);
+    for (auto &g : got) g.reserve(256);
     ic::parallel_for(threads, nrows, [&](int i, int wi) {
         std::vector<float> &g = got[(size_t)wi];
         const float *p = res + (size_t)i * (size_t)rowlen;
@@ -425,7 +425,8 @@ static bool median_sel(const float *res, int nrows, int rowlen, int threads, int
             const int nb = std::min(BLK, rowlen - k0);
             for (int k = 0; k < nb; k++) t[k] = xf(p[k0 + k]);
             uint32_t hit = 0;
-            for (int k = 0; k < nb; k++) hit |= (uint32_t)(t[k] == t[k]) & (uint32_t)((uint32_t)fbin(t[k]) - ubl <= span);
+            for (int k = 0; k < nb; k++)
+                hit |= (uint32_t)(t[k] == t[k]) & (uint32_t)((uint32_t)fbin(t[k]) - ubl <= span);
             if (hit)
                 for (int k = 0; k < nb; k++)
                     if (t[k] == t[k] && (uint32_t)fbin(t[k]) - ubl <= span) g.push_back(t[k]);
@@ -447,15 +448,15 @@ static bool median_sel(const float *res, int nrows, int rowlen, int threads, int
 
 /* Noise scale from the samples (hist: the per-worker histograms of the samples, filled by noise_tile); 0 when there
  * is none. */
-static float noise_scale(const float *res, int nrows, int rowlen, int threads, int nworkers,
-                         std::vector<std::vector<uint32_t>> &hist)
+static float noise_scale(const float *res, int nrows, int rowlen, int threads, int nworkers, uint32_t *hist)
 {
     double med = 0;
     if (!median_sel(res, nrows, rowlen, threads, nworkers, [](float v) { return v; }, med, hist, true)) return 0.f;
-    for (auto &h : hist) std::fill(h.begin(), h.end(), 0u);
+    std::fill(hist, hist + (size_t)nworkers * VP_HN, 0u);
     double mad = 0;
-    if (!median_sel(res, nrows, rowlen, threads, nworkers,
-                    [med](float v) { return (float)std::fabs((double)v - med); }, mad, hist, false))
+    if (!median_sel(
+            res, nrows, rowlen, threads, nworkers, [med](float v) { return (float)std::fabs((double)v - med); }, mad,
+            hist, false))
         return 0.f;
     return (float)(VP_NOISE_FACTOR * mad);
 }
@@ -463,12 +464,12 @@ static float noise_scale(const float *res, int nrows, int rowlen, int threads, i
 /* ---------------------------------------------------------------- pass B */
 
 struct Scratch {
-    std::vector<uint8_t> inb;        /* RGB8 window: tile body plus ring */
-    FBuf Y, Aw, Bw, Y2;              /* luma windows (origin = tile origin - VP_YPAD) */
-    FBuf qc[2];                      /* filtered chroma on the half grid */
-    FBuf zq[4];                      /* boxed a, b of the quarter grid stretched to the half grid width */
-    FBuf hz[2];                      /* the same stretched to the full width, one row per half-grid row */
-    FBuf rowf;                       /* per-row float lines */
+    std::vector<uint8_t> inb; /* RGB8 window: tile body plus ring */
+    FBuf Y, Aw, Bw, Y2; /* luma windows (origin = tile origin - VP_YPAD) */
+    FBuf qc[2]; /* filtered chroma on the half grid */
+    FBuf zq[4]; /* boxed a, b of the quarter grid stretched to the half grid width */
+    FBuf hz[2]; /* the same stretched to the full width, one row per half-grid row */
+    FBuf rowf; /* per-row float lines */
     std::vector<float> noise;
     Scratch()
     {
@@ -487,15 +488,23 @@ struct Scratch {
 
 /* Scratch of one worker of the quarter-grid stages (bands of VP_QBAND rows). */
 struct QScratch {
+    int qw = 0;
     std::vector<float> hs, tmp, ab[4];
-    explicit QScratch(int qw)
+    explicit QScratch(int w = 0) { init(w); }
+    void init(int w)
     {
+        if (w <= qw) return;
+        qw = w;
         const size_t rows = (size_t)VP_QBAND + 8;
         for (auto &v : ab) v.resize(rows * (size_t)qw);
         hs.resize(6 * rows * (size_t)qw);
         tmp.resize(6 * ((size_t)qw + 8));
     }
 };
+
+/* Thread-local scratch buffers for viewpass workers to eliminate repeated per-invocation allocations */
+static thread_local std::unique_ptr<Scratch> tl_vp_scratch;
+static thread_local std::unique_ptr<QScratch> tl_vp_qscratch;
 
 /* Guided filter of Cb and Cr by the 4 x 4 mean luma on the quarter grid, rows [y0, y1): the coefficients a, b.
  * One horizontal pass per row makes the six box sums (g, g g, cb, g cb, cr, g cr) from the padded row; one vertical
@@ -710,8 +719,8 @@ static void tile_run(const Run &r, Scratch &S, const uint8_t *ringrec, int X0, i
         const int lx0 = std::max(0, X0 - R), rx1 = std::min(W, X1 + R);
         for (int y = Y0; y < Y1; y++) {
             uint8_t *row = in + (size_t)(R + y - Y0) * (size_t)IW * 3;
-            memcpy(row + (size_t)(lx0 - (X0 - R)) * 3, ringrec + g.left + ((size_t)(y - Y0) * (size_t)R) * 3 +
-                                                           (size_t)(lx0 - (X0 - R)) * 3,
+            memcpy(row + (size_t)(lx0 - (X0 - R)) * 3,
+                   ringrec + g.left + ((size_t)(y - Y0) * (size_t)R) * 3 + (size_t)(lx0 - (X0 - R)) * 3,
                    (size_t)(X0 - lx0) * 3);
             memcpy(row + (size_t)R * 3, r.rgb + (ptrdiff_t)y * r.stride + (ptrdiff_t)X0 * 3, (size_t)bw * 3);
             memcpy(row + (size_t)(R + bw) * 3, ringrec + g.right + (size_t)(y - Y0) * (size_t)R * 3,
@@ -813,8 +822,8 @@ static void tile_run(const Run &r, Scratch &S, const uint8_t *ringrec, int X0, i
     if (r.chroma)
         for (int hy = hya; hy <= r.tyh.i1[(size_t)(Y1 - 1)]; hy++)
             for (int c = 0; c < 2; c++)
-                up2_row(S.qc[c].p + (size_t)(hy - hya) * VP_HS, hxa, S.hz[c].p + (size_t)(hy - hya) * (VP_TW + 16), X0, X1,
-                        r.hw, r.txh);
+                up2_row(S.qc[c].p + (size_t)(hy - hya) * VP_HS, hxa, S.hz[c].p + (size_t)(hy - hya) * (VP_TW + 16), X0,
+                        X1, r.hw, r.txh);
 
     /* output rows */
     float *line = S.rowf.p;
@@ -918,10 +927,10 @@ static float viewpass_run(uint8_t *rgb, ptrdiff_t stride, int W, int H, const cr
     const bool noise = measure && W >= 5 && H >= 5 && (H - 4 + VP_NOISE_STEP - 1) / VP_NOISE_STEP > 0;
     const int nrows = noise ? (H - 4 + VP_NOISE_STEP - 1) / VP_NOISE_STEP : 0, rowlen = W - 4;
     PoolBuf<float> res;
-    std::vector<std::vector<uint32_t>> nhist;
+    std::vector<uint32_t> nhist_flat;
     if (noise) {
         res.reset((size_t)nrows * (size_t)rowlen);
-        nhist.assign((size_t)nworkers, std::vector<uint32_t>(VP_HN, 0));
+        nhist_flat.assign((size_t)nworkers * VP_HN, 0);
     }
 
     if (r.chroma || r.ring > 0 || noise)
@@ -929,19 +938,17 @@ static float viewpass_run(uint8_t *rgb, ptrdiff_t stride, int W, int H, const cr
             const int X0 = (t % r.nx) * VP_TW, Y0 = (t / r.nx) * VP_TH;
             const int X1 = std::min(W, X0 + VP_TW), Y1 = std::min(H, Y0 + VP_TH);
             if (r.ring > 0) ring_store(r, r.ringbuf.get() + (size_t)t * r.ringsz, X0, X1, Y0, Y1);
-            if (r.chroma) {
-                quarter_tile(r, X0, X1, Y0, Y1);
-            }
+            if (r.chroma) { quarter_tile(r, X0, X1, Y0, Y1); }
             if (noise) {
                 float T[3 * (VP_TW + 8)];
-                noise_tile(r, res.get(), rowlen, T, nhist[(size_t)wi].data(), X0, X1, Y0, Y1);
+                noise_tile(r, res.get(), rowlen, T, nhist_flat.data() + (size_t)wi * VP_HN, X0, X1, Y0, Y1);
             }
         });
 
     /* 1. the noise scale */
     float s = p.sigma;
     if (measure) {
-        s = noise ? noise_scale(res.get(), nrows, rowlen, threads, nworkers, nhist) : 0.f;
+        s = noise ? noise_scale(res.get(), nrows, rowlen, threads, nworkers, nhist_flat.data()) : 0.f;
         if (p.sigma_cap > 0.f) s = std::min(s, p.sigma_cap);
     }
     if (p.flags == 0) return s;
@@ -965,21 +972,21 @@ static float viewpass_run(uint8_t *rgb, ptrdiff_t stride, int W, int H, const cr
             r.pB[c] = r.cq.get() + (size_t)(2 * c + 1) * nq;
         }
         const int nbands = (r.qh + VP_QBAND - 1) / VP_QBAND;
-        std::vector<std::unique_ptr<QScratch>> qs((size_t)nworkers);
-        ic::parallel_for(threads, nbands, [&](int bi, int wi) {
-            std::unique_ptr<QScratch> &z = qs[(size_t)wi];
-            if (!z) z.reset(new QScratch(r.qw));
+        ic::parallel_for(threads, nbands, [&](int bi, int) {
+            if (!tl_vp_qscratch) {
+                tl_vp_qscratch.reset(new QScratch(r.qw));
+            } else {
+                tl_vp_qscratch->init(r.qw);
+            }
             const int y0 = bi * VP_QBAND;
-            chroma_band(r, *z, y0, std::min(r.qh, y0 + VP_QBAND));
+            chroma_band(r, *tl_vp_qscratch, y0, std::min(r.qh, y0 + VP_QBAND));
         });
     }
-    std::vector<std::unique_ptr<Scratch>> scr((size_t)nworkers);
-    ic::parallel_for(threads, ntiles, [&](int ti, int wi) {
-        std::unique_ptr<Scratch> &sp = scr[(size_t)wi];
-        if (!sp) sp.reset(new Scratch());
+    ic::parallel_for(threads, ntiles, [&](int ti, int) {
+        if (!tl_vp_scratch) { tl_vp_scratch.reset(new Scratch()); }
         const int X0 = (ti % r.nx) * VP_TW, Y0 = (ti / r.nx) * VP_TH;
         const int X1 = std::min(W, X0 + VP_TW), Y1 = std::min(H, Y0 + VP_TH);
-        tile_run(r, *sp, r.ring > 0 ? r.ringbuf.get() + (size_t)ti * r.ringsz : nullptr, X0, X1, Y0, Y1);
+        tile_run(r, *tl_vp_scratch, r.ring > 0 ? r.ringbuf.get() + (size_t)ti * r.ringsz : nullptr, X0, X1, Y0, Y1);
     });
 
     return s;
