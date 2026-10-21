@@ -105,7 +105,13 @@ void shrink_band(float *d, const float *ll, int h, int w, float black, float slo
     for (int y = 0; y < h; y++) {
         const float *a = t1 + (size_t)y * w;
         float *b = t2 + (size_t)y * w;
-        for (int x = 0; x < w; x++) b[x] = (a[x > 0 ? x - 1 : 0] + a[x]) + a[x + 1 < w ? x + 1 : w - 1];
+        if (w >= 2) {
+            b[0] = (a[0] + a[0]) + a[1];
+            for (int x = 1; x < w - 1; x++) b[x] = (a[x - 1] + a[x]) + a[x + 1];
+            b[w - 1] = (a[w - 2] + a[w - 1]) + a[w - 1];
+        } else if (w == 1) {
+            b[0] = (a[0] + a[0]) + a[0];
+        }
     }
     for (int y = 0; y < h; y++) {
         const float *u = t2 + (size_t)(y > 0 ? y - 1 : 0) * w, *c = t2 + (size_t)y * w;
@@ -123,6 +129,12 @@ void shrink_band(float *d, const float *ll, int h, int w, float black, float slo
     }
 }
 
+/* Thread-local scratch buffer for shrink_plane to eliminate all per-invocation heap allocations */
+struct ShrinkScratch {
+    std::vector<float> buf;
+};
+static thread_local ShrinkScratch tl_shrink_scratch;
+
 /* One plane: gathers the used samples (rows r0.., columns c0.. of the plane that starts at pixel (oy, ox) of the mosaic,
  * count hp x wp, both even) from in, shrinks them, scatters the result to out. */
 void shrink_plane(const uint16_t *in, ptrdiff_t istride, uint16_t *out, ptrdiff_t ostride, int oy, int ox, int r0,
@@ -130,25 +142,36 @@ void shrink_plane(const uint16_t *in, ptrdiff_t istride, uint16_t *out, ptrdiff_
 {
     const int hh = hp / 2, wh = wp / 2;
     const size_t NP = (size_t)hp * wp, NB = (size_t)hh * wh, NH = (size_t)hp * wh;
-    std::vector<float> P(NP), lo(NH), hi(NH), ll(NB), lh(NB), hl(NB), hx(NB), t1(NB), t2(NB);
+    const size_t needed = NP + 2 * NH + 6 * NB;
+    if (tl_shrink_scratch.buf.size() < needed) { tl_shrink_scratch.buf.resize(needed); }
+    float *P = tl_shrink_scratch.buf.data();
+    float *lo = P + NP;
+    float *hi = lo + NH;
+    float *ll = hi + NH;
+    float *lh = ll + NB;
+    float *hl = lh + NB;
+    float *hx = hl + NB;
+    float *t1 = hx + NB;
+    float *t2 = t1 + NB;
+
     for (int j = 0; j < hp; j++) {
         const uint16_t *s = in + (ptrdiff_t)(oy + 2 * (r0 + j)) * istride + ox + 2 * c0;
-        float *d = P.data() + (size_t)j * wp;
+        float *d = P + (size_t)j * wp;
         for (int i = 0; i < wp; i++) d[i] = (float)s[2 * i];
     }
-    fwd_x(P.data(), hp, wp, lo.data(), hi.data());
-    fwd_y(lo.data(), hp, wh, ll.data(), lh.data());
-    fwd_y(hi.data(), hp, wh, hl.data(), hx.data()); /* hl: high along x, low along y; hx: high along both */
+    fwd_x(P, hp, wp, lo, hi);
+    fwd_y(lo, hp, wh, ll, lh);
+    fwd_y(hi, hp, wh, hl, hx); /* hl: high along x, low along y; hx: high along both */
     const float g_hl = HIGH_GAIN2 * LOW_GAIN2, g_hh = HIGH_GAIN2 * HIGH_GAIN2;
-    shrink_band(hl.data(), ll.data(), hh, wh, black, slope, read_var, k, g_hl, t1.data(), t2.data());
-    shrink_band(lh.data(), ll.data(), hh, wh, black, slope, read_var, k, g_hl, t1.data(), t2.data());
-    shrink_band(hx.data(), ll.data(), hh, wh, black, slope, read_var, k, g_hh, t1.data(), t2.data());
-    inv_y(ll.data(), lh.data(), hh, wh, lo.data());
-    inv_y(hl.data(), hx.data(), hh, wh, hi.data());
-    inv_x(lo.data(), hi.data(), hp, wh, P.data());
+    shrink_band(hl, ll, hh, wh, black, slope, read_var, k, g_hl, t1, t2);
+    shrink_band(lh, ll, hh, wh, black, slope, read_var, k, g_hl, t1, t2);
+    shrink_band(hx, ll, hh, wh, black, slope, read_var, k, g_hh, t1, t2);
+    inv_y(ll, lh, hh, wh, lo);
+    inv_y(hl, hx, hh, wh, hi);
+    inv_x(lo, hi, hp, wh, P);
     for (int j = 0; j < hp; j++) {
         uint16_t *d = out + (ptrdiff_t)(oy + 2 * (r0 + j)) * ostride + ox + 2 * c0;
-        const float *s = P.data() + (size_t)j * wp;
+        const float *s = P + (size_t)j * wp;
         for (int i = 0; i < wp; i++) {
             const float v = std::nearbyintf(s[i]);
             d[2 * i] = (uint16_t)(v < 0.0f ? 0.0f : (v > 65535.0f ? 65535.0f : v));
