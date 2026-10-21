@@ -102,15 +102,37 @@ static void demosaic_row(const float *m, ptrdiff_t S, int cw, int s0, const floa
     for (int k = 0; k < 3 * cw; k++) dst[k] = lut[I[k]];
 }
 
+/* Thread-local scratch buffer for render_band to eliminate all per-band heap allocations */
+struct RenderScratch {
+    std::vector<float> mos;
+    std::vector<uint16_t> tmp;
+    std::vector<float> pr, pg, pb;
+    std::vector<int32_t> pi;
+};
+static thread_local RenderScratch tl_render_scratch;
+
 /* Renders output rows [r0, r1) (rows of the box). */
 static void render_band(const RenderCtx &X, int r0, int r1)
 {
     const int rows = r1 - r0, n = X.cw + 2 * RENDER_PAD;
     const ptrdiff_t S = n;
-    std::vector<float> mos((size_t)(rows + 2 * RENDER_PAD) * n);
-    std::vector<uint16_t> tmp((size_t)n);
-    std::vector<float> pr((size_t)X.cw), pg((size_t)X.cw), pb((size_t)X.cw);
-    std::vector<int32_t> pi((size_t)X.cw * 3);
+    RenderScratch &sc = tl_render_scratch;
+    size_t sz_mos = (size_t)(rows + 2 * RENDER_PAD) * n;
+    if (sc.mos.size() < sz_mos) sc.mos.resize(sz_mos);
+    if (sc.tmp.size() < (size_t)n) sc.tmp.resize((size_t)n);
+    if (sc.pr.size() < (size_t)X.cw) {
+        sc.pr.resize((size_t)X.cw);
+        sc.pg.resize((size_t)X.cw);
+        sc.pb.resize((size_t)X.cw);
+    }
+    if (sc.pi.size() < (size_t)X.cw * 3) sc.pi.resize((size_t)X.cw * 3);
+    float *mos = sc.mos.data();
+    uint16_t *tmp = sc.tmp.data();
+    float *pr = sc.pr.data();
+    float *pg = sc.pg.data();
+    float *pb = sc.pb.data();
+    int32_t *pi = sc.pi.data();
+
     const int sxa = X.cx0 - RENDER_PAD; /* sensor column of mosaic column 0 */
     const int lo = std::min(n, std::max(0, X.wx0 - sxa));
     const int hi = std::max(lo, std::min(n, X.wx1 - sxa));
@@ -144,10 +166,10 @@ static void render_band(const RenderCtx &X, int r0, int r1)
         const float *m = &mos[(size_t)(y - r0 + RENDER_PAD) * n + RENDER_PAD];
         uint8_t *dst = X.out + (ptrdiff_t)y * X.ostride;
         const int ca = X.col[py][0], cb = X.col[py][1];
-        if (ca == 0) demosaic_row<0, 1>(m, S, X.cw, s0, X.mat, X.lut, dst, pr.data(), pg.data(), pb.data(), pi.data());
-        else if (cb == 0) demosaic_row<1, 0>(m, S, X.cw, s0, X.mat, X.lut, dst, pr.data(), pg.data(), pb.data(), pi.data());
-        else if (ca == 2) demosaic_row<2, 1>(m, S, X.cw, s0, X.mat, X.lut, dst, pr.data(), pg.data(), pb.data(), pi.data());
-        else demosaic_row<1, 2>(m, S, X.cw, s0, X.mat, X.lut, dst, pr.data(), pg.data(), pb.data(), pi.data());
+        if (ca == 0) demosaic_row<0, 1>(m, S, X.cw, s0, X.mat, X.lut, dst, pr, pg, pb, pi);
+        else if (cb == 0) demosaic_row<1, 0>(m, S, X.cw, s0, X.mat, X.lut, dst, pr, pg, pb, pi);
+        else if (ca == 2) demosaic_row<2, 1>(m, S, X.cw, s0, X.mat, X.lut, dst, pr, pg, pb, pi);
+        else demosaic_row<1, 2>(m, S, X.cw, s0, X.mat, X.lut, dst, pr, pg, pb, pi);
     }
 }
 
@@ -155,7 +177,8 @@ static void render_band(const RenderCtx &X, int r0, int r1)
  * wstride elements, which must hold the box plus the 2 pixel pad except where that leaves the sensor) into out (row
  * stride ostride bytes, may be negative). threads is already resolved (>= 1). */
 void render_window(const uint16_t *win, ptrdiff_t wstride, int wx0, int wy0, int wx1, int wy1, int cfa_layout, int cx0,
-                   int cy0, int cw, int ch, const crxfast_render_params &p, uint8_t *out, ptrdiff_t ostride, int threads)
+                   int cy0, int cw, int ch, const crxfast_render_params &p, uint8_t *out, ptrdiff_t ostride,
+                   int threads)
 {
     RenderCtx X;
     X.win = win;
@@ -181,9 +204,8 @@ void render_window(const uint16_t *win, ptrdiff_t wstride, int wx0, int wy0, int
     X.out = out;
     X.ostride = ostride;
     const int bands = (ch + RENDER_BAND - 1) / RENDER_BAND;
-    ic::parallel_for(threads, bands, [&](int i, int) {
-        render_band(X, i * RENDER_BAND, std::min(ch, (i + 1) * RENDER_BAND));
-    });
+    ic::parallel_for(threads, bands,
+                     [&](int i, int) { render_band(X, i * RENDER_BAND, std::min(ch, (i + 1) * RENDER_BAND)); });
 }
 
 } // namespace crx
