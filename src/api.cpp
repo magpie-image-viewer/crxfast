@@ -156,6 +156,7 @@ static void decode_rows(crxfast_handle *h, int rs, int re, int x0, int y0, int x
     } else {
         /* phase 1: every (plane, band) bitstream in parallel, biggest first */
         std::vector<Task> tasks;
+        tasks.reserve(jobs.size() * (size_t)img.subbandCount);
         for (size_t j = 0; j < jobs.size(); j++) {
             jobs[j].pre.assign(img.subbandCount, std::vector<int32_t>());
             for (int b = 0; b < img.subbandCount; b++) {
