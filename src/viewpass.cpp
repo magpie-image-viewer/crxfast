@@ -378,9 +378,9 @@ template <class F>
 static bool median_sel(const float *res, int nrows, int rowlen, int threads, int nworkers, F xf, double &out,
                        uint32_t *hist, bool have_hist)
 {
-    const int BLK = 256;
     if (!have_hist)
         ic::parallel_for(threads, nrows, [&](int i, int wi) {
+            const int BLK = 256; // MSVC is stupid and doesn't capture this properly
             uint32_t *h = hist + (size_t)wi * VP_HN;
             const float *p = res + (size_t)i * (size_t)rowlen;
             float t[BLK];
@@ -418,6 +418,7 @@ static bool median_sel(const float *res, int nrows, int rowlen, int threads, int
     std::vector<std::vector<float>> got((size_t)nworkers);
     for (auto &g : got) g.reserve(256);
     ic::parallel_for(threads, nrows, [&](int i, int wi) {
+        const int BLK = 256; // MSVC is stupid and doesn't capture this properly
         std::vector<float> &g = got[(size_t)wi];
         const float *p = res + (size_t)i * (size_t)rowlen;
         float t[BLK];
