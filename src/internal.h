@@ -129,6 +129,9 @@ static CRX_INLINE uint64_t ld64be(const uint8_t *p)
     return bswap64(v);
 }
 
+/* a + b with two's-complement wrap-around, well defined for any int32 operands (corrupt streams can overflow) */
+static CRX_INLINE int32_t wadd32(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
+
 static uint32_t sgetn(int n, const uint8_t *s)
 {
     uint32_t v = 0;

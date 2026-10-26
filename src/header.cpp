@@ -246,7 +246,7 @@ int readImageHeaders(ImageDesc *img, const uint8_t *mdatPtr, int32_t mdatHdrSize
         if (got != (int64_t)tile->mdatQPDataSize) return -1;
         const uint8_t *buf = qpbuf.data();
         uint64_t bp = 0;
-        size_t lim = tile->mdatQPDataSize + PAD_BYTES;
+        size_t lim = tile->mdatQPDataSize + SLOW_LIMIT_BYTES; /* an 8-byte peek at lim - 1 stays inside the zeroed pad */
 
         unsigned qpWidth = (tile->width >> 3) + ((tile->width & 7) != 0);
         unsigned qpHeight = (tile->height >> 1) + (tile->height & 1);

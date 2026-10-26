@@ -36,7 +36,7 @@ static CRX_INLINE void decodeSymbolL1(BandParam *param, const uint8_t *buf, uint
     } else param->lineBuf1[1] = param->lineBuf0[1];
 
     uint32_t bitCode = RD_SYM();
-    param->lineBuf1[1] += -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1);
+    param->lineBuf1[1] = wadd32(param->lineBuf1[1], -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1));
     if (notEOL) {
     /* unsigned arithmetic: the difference is often negative, and shifting a negative value left is
      * undefined before C++20 (the result is the same two's complement value) */
@@ -112,7 +112,7 @@ static CRX_INLINE void decodeSymbolL1Rounded(BandParam *param, const uint8_t *bu
     }
     uint32_t bitCode = RD_SYM();
     int32_t code = -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1);
-    param->lineBuf1[1] = param->roundedBitsMask * 2 * code + (code >> 31) + sym;
+    param->lineBuf1[1] = wadd32(wadd32((int32_t)((uint32_t)param->roundedBitsMask * 2u * (uint32_t)code), code >> 31), sym);
     if (doCode) {
         if (param->lineBuf0[2] > param->lineBuf0[1])
             code = (param->lineBuf0[2] - param->lineBuf0[1] + param->roundedBitsMask - 1) >> param->roundedBits;
@@ -512,14 +512,14 @@ static int decodeTopLineL1(BandParam *param)
             param->lineBuf1[1] = 0;
         }
         uint32_t bitCode = RD_SYM();
-        param->lineBuf1[1] += -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1);
+        param->lineBuf1[1] = wadd32(param->lineBuf1[1], -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1));
         k = predictK(k, bitCode, 15);
         ++param->lineBuf1;
     }
     if (length == 1) {
         param->lineBuf1[1] = param->lineBuf1[0];
         uint32_t bitCode = RD_SYM();
-        param->lineBuf1[1] += -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1);
+        param->lineBuf1[1] = wadd32(param->lineBuf1[1], -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1));
         k = predictK(k, bitCode, 15);
         ++param->lineBuf1;
     }
@@ -571,14 +571,14 @@ static int decodeTopLineRounded(BandParam *param)
         }
         uint32_t bitCode = RD_SYM();
         int32_t sVal = -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1);
-        param->lineBuf1[1] += param->roundedBitsMask * 2 * sVal + (sVal >> 31);
+        param->lineBuf1[1] = wadd32(wadd32(param->lineBuf1[1], (int32_t)((uint32_t)param->roundedBitsMask * 2u * (uint32_t)sVal)), sVal >> 31);
         k = predictK(k, bitCode, 15);
         ++param->lineBuf1;
     }
     if (length == 1) {
         uint32_t bitCode = RD_SYM();
         int32_t sVal = -(int32_t)(bitCode & 1) ^ (int32_t)(bitCode >> 1);
-        param->lineBuf1[1] += param->roundedBitsMask * 2 * sVal + (sVal >> 31);
+        param->lineBuf1[1] = wadd32(wadd32(param->lineBuf1[1], (int32_t)((uint32_t)param->roundedBitsMask * 2u * (uint32_t)sVal)), sVal >> 31);
         k = predictK(k, bitCode, 15);
         ++param->lineBuf1;
     }
