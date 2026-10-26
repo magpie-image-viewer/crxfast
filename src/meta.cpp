@@ -499,7 +499,7 @@ bool custom2_010c(const Tiff &mn, std::vector<uint32_t> &vals)
 }
 
 /* The bits per sample the CRX codec header (the CMP1 box of the moov box) of the file declares, or 0. The box
- * data is read as LibRaw does: version at +4, bits at +24. */
+ * data is read as the CR3 open does: version at +4, bits at +24. */
 int cmp1_bits(const uint8_t *head, size_t n)
 {
     size_t i = find4(head, n, "CMP1");

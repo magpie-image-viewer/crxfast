@@ -245,7 +245,7 @@ static void parse_meta(const uint8_t *ci, bool be, crxfast_r5m2_meta *m)
     }
 }
 
-/* The model ends in "EOS R5m2" (the maker-note name) or "EOS R5 Mark II" (LibRaw's name), as a whole word. */
+/* The model ends in "EOS R5m2" (the maker-note name) or "EOS R5 Mark II" (the normalised name), as a whole word. */
 static bool model_ends_with(const std::string &model, const char *tail)
 {
     size_t n = strlen(tail);

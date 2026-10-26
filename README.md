@@ -12,7 +12,7 @@ unpack at one thread, and further with threads.
 
 What it does:
 
-- parses the file with LibRaw's `open_file()` (container, EXIF, Canon makernotes, colour data)
+- parses the CR3 file itself (container, EXIF, Canon makernotes, colour data; see Credits)
   and reports sizes, crop, margins, CFA layout, black and white levels, white balance and colour
   matrices;
 - decodes a sensor window `[x0, x1) x [y0, y1)` or the full sensor. Rows below the window are
@@ -27,9 +27,8 @@ images (some other bodies) are rejected with an error rather than decoded untest
 
 ## Build
 
-Needs CMake 3.16 or newer and a C++17 compiler. By default the build downloads the LibRaw 0.22.1
-release from GitHub (checked against its SHA-256) and compiles it statically into the library,
-position independent and with `LIBRAW_NOTHREADS`. No patched LibRaw is needed.
+Needs CMake 3.16 or newer and a C++17 compiler. The library has no dependency besides imgcore (fetched by
+CMake). LibRaw is only needed for the reference tools, with `-DCRXFAST_LIBRAW_REFERENCE=ON`.
 
 Linux / macOS:
 
@@ -48,12 +47,13 @@ Options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `LIBRAW_DIR` | empty | Compile this LibRaw source tree (0.21 or newer) instead of downloading the release |
-| `CRXFAST_LIBRAW_VERSION` | `0.22.1` | LibRaw release tag to download |
+| `CRXFAST_LIBRAW_REFERENCE` | `OFF` | Fetch LibRaw and build the reference tool `crxbench` (not part of the library) |
+| `LIBRAW_DIR` | empty | With the reference option: compile this LibRaw source tree (0.21 or newer) instead of downloading the release |
+| `CRXFAST_LIBRAW_VERSION` | `0.22.1` | With the reference option: LibRaw release tag to download |
 | `CRXFAST_MARCH` | `native` (GCC/Clang), none (MSVC) | `-march` value (`x86-64-v3` for a library that runs on Intel Skylake and AMD Zen 1 and later), or `generic` for a portable build of the compiler's default target; with MSVC an `/arch:` value such as `AVX2` (`x86-64-v3` and `x86-64-v4` map to `AVX2` and `AVX512`) |
-| `CRXFAST_TOOLS` | `ON` | Build `crxbench` |
+| `CRXFAST_TOOLS` | `ON` | Build `crxmeta` (and `crxbench` with the reference option) |
 | `CRXFAST_BUILD_TESTS` | `OFF` | Build and register `test_prune` and `test_cpu_opt` and the Python tests (run with `ctest`) |
-| `FETCHCONTENT_BASE_DIR` | inside the build dir | Where the LibRaw download is kept (standard CMake option) |
+| `FETCHCONTENT_BASE_DIR` | inside the build dir | Where the downloads are kept (standard CMake option) |
 
 **The default build runs only on the class of CPU that built it.** `-march=native` lets the compiler use every
 instruction the building CPU has (AVX-512 on a Zen 4 or Zen 5, for instance), so a library built on one machine can
@@ -73,8 +73,8 @@ the check alone. The environment variable `CRXFAST_TEST_CPU_FAIL=1` forces the f
 few percent (BMI/LZCNT instructions); a `generic` build is fully supported and produces the same
 pixels.
 
-`LIBRAW_NOTHREADS` changes the layout of the LibRaw class, so a LibRaw given with `LIBRAW_DIR` is
-compiled by this build rather than linked as a prebuilt library.
+With the reference option, `LIBRAW_NOTHREADS` changes the layout of the LibRaw class, so a LibRaw given with
+`LIBRAW_DIR` is compiled by this build rather than linked as a prebuilt library.
 
 ## API
 
@@ -176,7 +176,9 @@ with crxfast.Frame(lib, 'IMG_0001.CR3') as f:
 ## Verification
 
 crxfast is only useful if its pixels are exactly LibRaw's, so every change was checked pixel for
-pixel:
+pixel. The comparison tools below (`crxbench`, `tools/window_all.py`) need a build with
+`-DCRXFAST_LIBRAW_REFERENCE=ON`. The CR3 open (`src/cr3open.cpp`) was checked field for field against LibRaw's
+on 1173 R1, R5 and R5 Mark II files, with 0 differences:
 
 - **Windows around the AF point.** `crxbench dump LIST OUTDIR` decodes, for every file of a list,
   the window around a box plus a 32-pixel margin and the optical-black strip, and writes them in a
@@ -193,15 +195,14 @@ pixel:
   pixels of LibRaw's decode; `tools/window_all.py LIST crxbench` runs it over a list and reports
   timings per ISO.
 
-The packaged build in this repository (LibRaw 0.22.1 fetched by CMake, `-march=native` and
-`generic`) reproduces the reference dumps of a 40-frame subset exactly (19,231,700 pixels, 0
+The packaged build in this repository (`-march=native` and `generic`) reproduces the reference dumps of a 40-frame subset exactly (19,231,700 pixels, 0
 differences, 1 and 8 threads per frame) and matches stock LibRaw's full-frame unpack.
 
 ## Performance
 
 Measured on an AMD Zen 5 desktop, R5 Mark II files of 8480 x 5650 sensor pixels, a window around
 the AF point with a 32-pixel margin, files in the page cache. "Decode" excludes
-`crxfast_open()` (about 3-6 ms, mostly LibRaw's container parsing).
+`crxfast_open()` (about 3-6 ms, mostly the container parsing).
 
 | Case | crxfast | LibRaw 0.22 (patched row window) |
 |---|---|---|
@@ -226,13 +227,15 @@ generic 71.8 ms.
 
 - Only single-tile, four-plane CRX images (encType 0 or 1) are decoded; other layouts return an
   error.
-- On Windows, paths go through the ANSI code page (`CreateFileA` and LibRaw's narrow
-  `open_file()`), so paths with characters outside it cannot be opened.
+- On Windows, paths go through the ANSI code page (`CreateFileA`), so paths with characters outside it cannot be opened.
 - The Windows (MSVC) build is written for but has not been compiled or tested yet.
 
 ## Licence
 
 GNU Lesser General Public License version 2.1 only (`LGPL-2.1-only`), see [LICENSE](LICENSE).
 The decoder is derived from LibRaw's `src/decoders/crx.cpp` (Copyright 2018-2019 Alexey
-Danilchenko, Copyright 2019 Alex Tutubalin, LibRaw LLC); LibRaw is linked statically. Details and
-credits are in [NOTICE.md](NOTICE.md).
+Danilchenko, Copyright 2019 Alex Tutubalin, LibRaw LLC). LibRaw's code was used in the development of
+crxfast: the CRX decoder and the CR3 container and colour handling (`src/cr3open.cpp`, including the
+Canon colour-matrix table that originates from Adobe) were ported from it, and the library no longer
+links LibRaw. LibRaw is offered under the LGPL 2.1 or the CDDL 1.0; crxfast takes the LGPL 2.1. Details
+and credits are in [NOTICE.md](NOTICE.md).
