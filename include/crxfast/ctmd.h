@@ -23,7 +23,7 @@ extern "C" {
  * such data (no CTMD track, no type-8 record, no tag 0x000d block of the expected size, or, for the handle forms,
  * a body other than the R5 Mark II), IC_E_ARG for an invalid argument, IC_E_IO when the file cannot be opened or
  * read (crxfast_last_error() has the message).
- * The handle forms compare the Model LibRaw read with "EOS R5m2"; the path forms (no crxfast_open, about 0.3 ms
+ * The handle forms compare the Model read from the maker note with "EOS R5m2"; the path forms (no crxfast_open, about 0.3 ms
  * instead of 3 ms) cannot, so their caller checks the Model.
  */
 #define CRXFAST_META_NA 1

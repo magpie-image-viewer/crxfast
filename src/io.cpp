@@ -5,12 +5,21 @@
  */
 #include "internal.h"
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 namespace crx {
 
 #ifdef _WIN32
 crx_fd crx_fopen(const char *path)
 { return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL); }
 void crx_fclose(crx_fd fd) { CloseHandle(fd); }
+int64_t crx_fsize(crx_fd fd)
+{
+    LARGE_INTEGER sz;
+    return GetFileSizeEx(fd, &sz) ? (int64_t)sz.QuadPart : -1;
+}
 int64_t crx_pread(crx_fd fd, void *buf, size_t n, int64_t off)
 {
     size_t done = 0;
@@ -33,6 +42,11 @@ void crx_willneed(crx_fd, int64_t, int64_t) {}
 #else
 crx_fd crx_fopen(const char *path) { return open(path, O_RDONLY); }
 void crx_fclose(crx_fd fd) { close(fd); }
+int64_t crx_fsize(crx_fd fd)
+{
+    struct stat st;
+    return fstat(fd, &st) == 0 ? (int64_t)st.st_size : -1;
+}
 int64_t crx_pread(crx_fd fd, void *buf, size_t n, int64_t off)
 {
     size_t done = 0;

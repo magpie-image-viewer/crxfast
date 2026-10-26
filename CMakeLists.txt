@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-only
 #
-# crxfast: shared library libcrxfast (crxfast.dll on Windows) and the crxbench tool.
+# crxfast: shared library libcrxfast (crxfast.dll on Windows) and the crxmeta tool.
 #
-#   cmake -B build                       # fetches LibRaw 0.22.1 and builds it statically
+#   cmake -B build                       # fetches imgcore only; no LibRaw
 #   cmake --build build -j               # Linux / macOS
 #   cmake --build build --config Release # Visual Studio generators
 #
 # Options:
-#   LIBRAW_DIR      an existing LibRaw source tree (0.21 or newer, with CR3 support) to compile in
-#                   instead of downloading the release tarball
+#   CRXFAST_LIBRAW_REFERENCE  OFF by default. ON fetches LibRaw 0.22.1 (or uses LIBRAW_DIR, an existing LibRaw
+#                   source tree, 0.21 or newer) and builds the reference tool crxbench, which compares crxfast with
+#                   LibRaw's own decoder (also used by tools/parity.py, tools/window_all.py, tests/test_render.py).
+#                   The library never contains LibRaw code, with or without this option.
 #   CRXFAST_MARCH   GCC/Clang -march value; default "native" where the compiler accepts it, so the
 #                   library is tuned for the machine that builds it. "generic" (or an empty value)
 #                   gives a portable build for the compiler's default target; znver5, znver4,
@@ -20,7 +22,7 @@
 #   CRXFAST_JPEG    export crxfast_encode_jpeg (threaded baseline JPEG encode with libjpeg-turbo); default ON when
 #                   find_package(JPEG) finds a libjpeg (libjpeg-turbo recommended). Without it the export is absent
 #                   and nothing else changes. Windows: vcpkg install libjpeg-turbo, -DCMAKE_TOOLCHAIN_FILE=<vcpkg>.
-#   CRXFAST_TOOLS   build crxbench and crxmeta (default ON)
+#   CRXFAST_TOOLS   build crxmeta, and crxbench with CRXFAST_LIBRAW_REFERENCE (default ON)
 #   CRXFAST_BUILD_TESTS  build and register the test_prune and test_cpu_opt executables and the test_render script (default OFF)
 cmake_minimum_required(VERSION 3.16)
 project(crxfast VERSION 0.2.0 LANGUAGES C CXX)
@@ -48,58 +50,59 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
-option(CRXFAST_TOOLS "Build the crxbench and crxmeta tools" ON)
+option(CRXFAST_TOOLS "Build the crxmeta tool (and crxbench with CRXFAST_LIBRAW_REFERENCE)" ON)
 option(CRXFAST_BUILD_TESTS "Build and register the test_prune and test_cpu_opt tests" OFF)
 option(CRXFAST_JPEG "Export crxfast_encode_jpeg (needs libjpeg)" ON)
-set(LIBRAW_DIR "" CACHE PATH "LibRaw source tree to use instead of downloading a release")
+option(CRXFAST_LIBRAW_REFERENCE "Fetch LibRaw and build the reference tool crxbench (not part of the library)" OFF)
+set(LIBRAW_DIR "" CACHE PATH "LibRaw source tree to use instead of downloading a release (CRXFAST_LIBRAW_REFERENCE)")
 set(CRXFAST_LIBRAW_VERSION "0.22.1" CACHE STRING "LibRaw release fetched when LIBRAW_DIR is not set")
 set(CRXFAST_LIBRAW_SHA256 "e676248284075605aa2697a66eeed7dc258820bd1d4988c724d29edffd726726"
     CACHE STRING "SHA-256 of the LibRaw release tarball (empty to skip the check)")
 
-# ---------------------------------------------------------------- LibRaw (static, PIC, no threads)
-if(LIBRAW_DIR)
-  get_filename_component(LIBRAW_SRC "${LIBRAW_DIR}" ABSOLUTE)
-else()
-  include(FetchContent)
-  set(_libraw_hash "")
-  if(CRXFAST_LIBRAW_SHA256)
-    set(_libraw_hash URL_HASH SHA256=${CRXFAST_LIBRAW_SHA256})
+# ---------------------------------------------------------------- LibRaw reference (optional, static, PIC, no threads)
+if(CRXFAST_LIBRAW_REFERENCE)
+  if(LIBRAW_DIR)
+    get_filename_component(LIBRAW_SRC "${LIBRAW_DIR}" ABSOLUTE)
+  else()
+    set(_libraw_hash "")
+    if(CRXFAST_LIBRAW_SHA256)
+      set(_libraw_hash URL_HASH SHA256=${CRXFAST_LIBRAW_SHA256})
+    endif()
+    FetchContent_Declare(libraw
+      URL https://github.com/LibRaw/LibRaw/archive/refs/tags/${CRXFAST_LIBRAW_VERSION}.tar.gz
+      ${_libraw_hash}
+      SOURCE_SUBDIR no-cmake-project)   # LibRaw has no CMake build; only the sources are needed
+    FetchContent_MakeAvailable(libraw)
+    set(LIBRAW_SRC "${libraw_SOURCE_DIR}")
   endif()
-  FetchContent_Declare(libraw
-    URL https://github.com/LibRaw/LibRaw/archive/refs/tags/${CRXFAST_LIBRAW_VERSION}.tar.gz
-    ${_libraw_hash}
-    SOURCE_SUBDIR no-cmake-project)   # LibRaw has no CMake build; only the sources are needed
-  FetchContent_MakeAvailable(libraw)
-  set(LIBRAW_SRC "${libraw_SOURCE_DIR}")
-endif()
-if(NOT EXISTS "${LIBRAW_SRC}/libraw/libraw.h")
-  message(FATAL_ERROR "no LibRaw source tree at '${LIBRAW_SRC}' (libraw/libraw.h is missing)")
-endif()
+  if(NOT EXISTS "${LIBRAW_SRC}/libraw/libraw.h")
+    message(FATAL_ERROR "no LibRaw source tree at '${LIBRAW_SRC}' (libraw/libraw.h is missing)")
+  endif()
 
-# The object list of LibRaw's Makefile.dist: every source file except the *_ph.cpp fragments,
-# which are #included by other files.
-file(GLOB LIBRAW_SOURCES "${LIBRAW_SRC}/src/*.cpp" "${LIBRAW_SRC}/src/*/*.cpp")
-list(FILTER LIBRAW_SOURCES EXCLUDE REGEX "_ph\\.cpp$")
-add_library(crxfast_libraw STATIC ${LIBRAW_SOURCES})
-target_include_directories(crxfast_libraw PUBLIC "${LIBRAW_SRC}")
-# LIBRAW_NOTHREADS changes the layout of the LibRaw class, so it is PUBLIC: every user of the
-# LibRaw headers (crxfast, crxbench) must see the same value.
-target_compile_definitions(crxfast_libraw PUBLIC LIBRAW_NOTHREADS)
-if(WIN32)
-  target_compile_definitions(crxfast_libraw PUBLIC LIBRAW_NODLL WIN32 _CRT_SECURE_NO_WARNINGS)
-  target_link_libraries(crxfast_libraw PUBLIC ws2_32)
-endif()
-# No FMA contraction in LibRaw either (the render and the decode must round like the numpy references).
-if(MSVC)
-  target_compile_options(crxfast_libraw PRIVATE /O2 /EHsc /W0 /fp:precise)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")  # clang-cl maps /fp:precise to -ffp-contract=on
-    target_compile_options(crxfast_libraw PRIVATE /clang:-ffp-contract=off)
+  # The object list of LibRaw's Makefile.dist: every source file except the *_ph.cpp fragments,
+  # which are #included by other files.
+  file(GLOB LIBRAW_SOURCES "${LIBRAW_SRC}/src/*.cpp" "${LIBRAW_SRC}/src/*/*.cpp")
+  list(FILTER LIBRAW_SOURCES EXCLUDE REGEX "_ph\\.cpp$")
+  add_library(crxfast_libraw STATIC ${LIBRAW_SOURCES})
+  target_include_directories(crxfast_libraw PUBLIC "${LIBRAW_SRC}")
+  # LIBRAW_NOTHREADS changes the layout of the LibRaw class, so it is PUBLIC: every user of the
+  # LibRaw headers (crxbench) must see the same value.
+  target_compile_definitions(crxfast_libraw PUBLIC LIBRAW_NOTHREADS)
+  if(WIN32)
+    target_compile_definitions(crxfast_libraw PUBLIC LIBRAW_NODLL WIN32 _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(crxfast_libraw PUBLIC ws2_32)
   endif()
-else()
-  target_compile_options(crxfast_libraw PRIVATE -O2 -w -ffp-contract=off)
-endif()
-if(NOT WIN32)
-  target_link_libraries(crxfast_libraw PUBLIC m)
+  if(MSVC)
+    target_compile_options(crxfast_libraw PRIVATE /O2 /EHsc /W0 /fp:precise)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")  # clang-cl maps /fp:precise to -ffp-contract=on
+      target_compile_options(crxfast_libraw PRIVATE /clang:-ffp-contract=off)
+    endif()
+  else()
+    target_compile_options(crxfast_libraw PRIVATE -O2 -w -ffp-contract=off)
+  endif()
+  if(NOT WIN32)
+    target_link_libraries(crxfast_libraw PUBLIC m)
+  endif()
 endif()
 
 # ---------------------------------------------------------------- target instruction set
@@ -130,7 +133,7 @@ if(CRXFAST_MARCH AND NOT CRXFAST_MARCH STREQUAL "generic")
     set(CRXFAST_ARCH_FLAGS "-march=${CRXFAST_MARCH}")
   endif()
 endif()
-message(STATUS "crxfast: LibRaw from ${LIBRAW_SRC}; target ISA flags: '${CRXFAST_ARCH_FLAGS}'")
+message(STATUS "crxfast: target ISA flags: '${CRXFAST_ARCH_FLAGS}'")
 
 find_package(Threads REQUIRED)
 set(CRXFAST_JPEG_ACTIVE OFF)
@@ -144,14 +147,14 @@ if(CRXFAST_JPEG)
 endif()
 
 # ---------------------------------------------------------------- libcrxfast
-add_library(crxfast SHARED src/api.cpp src/bitstream.cpp src/ctmd.cpp src/header.cpp src/io.cpp src/linedec.cpp
+add_library(crxfast SHARED src/api.cpp src/bitstream.cpp src/cr3open.cpp src/ctmd.cpp src/header.cpp src/io.cpp src/linedec.cpp
                               src/meta.cpp src/meta_tables.cpp src/plane.cpp src/qstep.cpp src/render.cpp src/shrink.cpp src/viewpass.cpp src/wavelet.cpp
                               src/isa_probe.cpp src/cpucheck.cpp)
 target_include_directories(crxfast PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_definitions(crxfast PRIVATE CRXFAST_BUILD_DLL)
 imgcore_library_defaults(crxfast)
 imgcore_strict_fp(crxfast)
-target_link_libraries(crxfast PRIVATE crxfast_libraw Threads::Threads)
+target_link_libraries(crxfast PRIVATE Threads::Threads)
 target_link_libraries(crxfast PUBLIC imgcore::imgcore)
 if(CRXFAST_JPEG_ACTIVE)
   target_sources(crxfast PRIVATE src/jpeg.cpp)
@@ -165,14 +168,14 @@ list(REMOVE_ITEM _crx_sources "src/cpucheck.cpp")
 if(CRXFAST_ARCH_FLAGS)
   set_source_files_properties(${_crx_sources} PROPERTIES COMPILE_OPTIONS "${CRXFAST_ARCH_FLAGS}")
 endif()
+# cr3open.cpp reproduces LibRaw's float arithmetic for the colour matrices: no FMA contraction there.
+if(NOT MSVC)
+  set_property(SOURCE src/cr3open.cpp APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 if(MSVC)
   target_compile_options(crxfast PRIVATE /O2 /EHsc)
 else()
   target_compile_options(crxfast PRIVATE -O3)
-  if(NOT APPLE)
-    # keep the statically linked LibRaw out of the exported symbol table
-    target_link_options(crxfast PRIVATE "LINKER:--exclude-libs,ALL")
-  endif()
 endif()
 if(WIN32)
   set_target_properties(crxfast PROPERTIES PREFIX "" OUTPUT_NAME crxfast)
@@ -180,12 +183,14 @@ endif()
 
 # ---------------------------------------------------------------- tools
 if(CRXFAST_TOOLS)
-  add_executable(crxbench tools/crxbench.cpp)
-  target_link_libraries(crxbench PRIVATE crxfast crxfast_libraw Threads::Threads)
-  if(MSVC)
-    target_compile_options(crxbench PRIVATE /O2 /EHsc)
-  else()
-    target_compile_options(crxbench PRIVATE -O2)
+  if(CRXFAST_LIBRAW_REFERENCE)
+    add_executable(crxbench tools/crxbench.cpp)
+    target_link_libraries(crxbench PRIVATE crxfast crxfast_libraw Threads::Threads)
+    if(MSVC)
+      target_compile_options(crxbench PRIVATE /O2 /EHsc)
+    else()
+      target_compile_options(crxbench PRIVATE -O2)
+    endif()
   endif()
   add_executable(crxmeta tools/crxmeta.cpp)
   target_link_libraries(crxmeta PRIVATE crxfast)
@@ -201,7 +206,7 @@ if(CRXFAST_BUILD_TESTS)
   enable_testing()
   add_executable(test_prune tests/test_prune.cpp src/wavelet.cpp src/bitstream.cpp src/io.cpp src/linedec.cpp src/qstep.cpp)
   target_include_directories(test_prune PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  target_link_libraries(test_prune PRIVATE crxfast_libraw imgcore::imgcore Threads::Threads)
+  target_link_libraries(test_prune PRIVATE imgcore::imgcore Threads::Threads)
   if(MSVC)
     target_compile_options(test_prune PRIVATE /O2 /EHsc)
   else()
@@ -211,7 +216,7 @@ if(CRXFAST_BUILD_TESTS)
 
   add_executable(test_cpu_opt tests/test_cpu_opt.cpp src/wavelet.cpp src/bitstream.cpp src/io.cpp src/linedec.cpp src/qstep.cpp)
   target_include_directories(test_cpu_opt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  target_link_libraries(test_cpu_opt PRIVATE crxfast_libraw imgcore::imgcore Threads::Threads)
+  target_link_libraries(test_cpu_opt PRIVATE imgcore::imgcore Threads::Threads)
   if(MSVC)
     target_compile_options(test_cpu_opt PRIVATE /O2 /EHsc ${CRXFAST_ARCH_FLAGS})
   else()
@@ -221,7 +226,7 @@ if(CRXFAST_BUILD_TESTS)
 
   add_executable(test_render_parity tests/test_render_parity.cpp src/render.cpp)
   target_include_directories(test_render_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  target_link_libraries(test_render_parity PRIVATE crxfast_libraw imgcore::imgcore Threads::Threads)
+  target_link_libraries(test_render_parity PRIVATE imgcore::imgcore Threads::Threads)
   if(MSVC)
     target_compile_options(test_render_parity PRIVATE /O2 /EHsc ${CRXFAST_ARCH_FLAGS})
   else()

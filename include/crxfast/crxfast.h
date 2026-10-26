@@ -4,16 +4,16 @@
  * Copyright (C) 2018-2019 Alexey Danilchenko
  * Copyright (C) 2019 Alex Tutubalin, LibRaw LLC
  * The entropy decoder, dequantisation and inverse wavelet are derived from LibRaw's
- * src/decoders/crx.cpp. This file is distributed under the GNU Lesser General Public
+ * src/decoders/crx.cpp; the CR3 container and colour handling of src/cr3open.cpp follows LibRaw's too.
+ * This file is distributed under the GNU Lesser General Public
  * License version 2.1 only (see LICENSE and NOTICE.md).
  *
- * Container parsing (ISO BMFF boxes, EXIF, Canon makernotes, colour data) is delegated to
- * LibRaw's open_file(); the decode itself reads the mdat bytes directly with pread()
- * (ReadFile() on Windows) and never goes through LibRaw's datastream. The file is only ever
- * opened for reading.
+ * Container parsing (ISO BMFF boxes, EXIF, Canon makernotes, colour data) is done by the
+ * library itself (src/cr3open.cpp); LibRaw is not linked. The decode reads the mdat bytes
+ * directly with pread() (ReadFile() on Windows). The file is only ever opened for reading.
  *
  * Paths are passed to the operating system as narrow strings: UTF-8 bytes on Linux and macOS,
- * the ANSI code page on Windows (CreateFileA and LibRaw's narrow open_file()).
+ * the ANSI code page on Windows (CreateFileA).
  *
  * Errors: a failed call returns a negative ic_status (IC_E_ARG for a bad argument, IC_E_IO when a file cannot be
  * opened or read, IC_E_FORMAT when the file is not a CR3 or its header is unsupported, IC_E_DECODE when the coded
@@ -114,7 +114,7 @@ CRXFAST_API const char *crxfast_isa(void);
  * CRXFAST_TEST_CPU_FAIL=1 (any non-empty value except 0) makes it fail, for tests. */
 CRXFAST_API ic_status crxfast_check_cpu(void);
 
-/* Opens a CR3 file: parses the container with LibRaw and reads the CRX mdat header. On success *out is the handle
+/* Opens a CR3 file: parses the CR3 container and reads the CRX mdat header. On success *out is the handle
  * (release it with crxfast_close); on failure *out is NULL. */
 CRXFAST_API ic_status crxfast_open(const char *path, crxfast_handle **out);
 CRXFAST_API void crxfast_close(crxfast_handle *h);
@@ -127,7 +127,7 @@ CRXFAST_API ic_status crxfast_get_info(const crxfast_handle *h, crxfast_info *in
  * that are not selected are left untouched in out. Set CRXFAST_PRUNE_HF (0x80) to skip Level 0
  * high-frequency subbands (bands 7, 8, 9) and synthesize the smooth base.
  * Vertical window: the decoder produces plane rows [rs, re) with rs = max(0, (y0 - guard) / 2) & ~7
- * and re = (y1 + guard) / 2, exactly like the patched LibRaw reference (rows above rs are
+ * and re = (y1 + guard) / 2, exactly like the reference decoder (rows above rs are
  * entropy-decoded only, rows below re are never read). If re > plane_height - 16 the whole plane
  * height is decoded from row 0 (also as in the reference). guard <= 0 selects the default of 32.
  * threads: 0 = all cores, 1 = the calling thread only, n = up to n threads (shared pool of the library) for the
