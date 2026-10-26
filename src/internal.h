@@ -16,7 +16,7 @@
  *    checks; the buffer is zero padded and bounds are checked once per line);
  *  - the entropy decoders keep the bit position, kParam and sParam in locals;
  *  - row-window decoding (rows above the window are entropy-decoded only, rows below are not
- *    read) and plane selection, matching the behaviour of the patched LibRaw reference;
+ *    read) and plane selection (the window rules of the LibRaw-derived reference decoder);
  *  - optional within-frame threading: every (plane, subband) bitstream is decoded by a worker
  *    into a coefficient buffer, then the per-plane inverse wavelet runs in parallel;
 #pragma once
@@ -24,7 +24,6 @@
  */
 #include "crxfast/ctmd.h"
 #include "imgcore/imgcore.hpp"
-#include "libraw/libraw.h"
 
 #include <algorithm>
 #include <atomic>
@@ -149,6 +148,8 @@ static const crx_fd CRX_BADFD = -1;
 #endif
 crx_fd crx_fopen(const char *path);
 void crx_fclose(crx_fd fd);
+/* Size of the open file in bytes, -1 on error. */
+int64_t crx_fsize(crx_fd fd);
 int64_t crx_pread(crx_fd fd, void *buf, size_t n, int64_t off);
 /* Asks the kernel to start reading [off, off + n) into the page cache without waiting for it. */
 void crx_willneed(crx_fd fd, int64_t off, int64_t n);
@@ -160,19 +161,19 @@ void crx_willneed(crx_fd fd, int64_t off, int64_t n);
  * and a run takes fewer bits than the columns it covers, so one line of w columns needs at most
  * 8 * w bytes; the slack covers the per-line run tail. */
 static size_t lineMarginBytes(uint32_t width) { return (size_t)width * 8 + 4096; }
-static const size_t PAD_BYTES = 64;       /* zero bytes after the buffered data (reads run up to ~40 past it) */
+static const size_t PAD_BYTES = 64; /* zero bytes after the buffered data (reads run up to ~40 past it) */
 static const size_t SLOW_LIMIT_BYTES = 32; /* slow symbol paths stop this far past the buffered data */
 static const size_t CHUNK_BYTES = 512 * 1024;
 
 struct Br {
-    uint8_t *buf;      /* allocation of cap + PAD_BYTES */
+    uint8_t *buf; /* allocation of cap + PAD_BYTES */
     size_t cap;
-    size_t filled;     /* valid bytes in buf */
-    uint64_t bitpos;   /* bit position in buf */
-    int64_t next_off;  /* next file offset to read */
+    size_t filled; /* valid bytes in buf */
+    uint64_t bitpos; /* bit position in buf */
+    int64_t next_off; /* next file offset to read */
     int64_t remaining; /* bytes of this stream not yet read */
-    size_t margin;     /* bytes kept buffered ahead of the bit position (lineMarginBytes) */
-    size_t first;      /* size of the first read; 0 once it is done */
+    size_t margin; /* bytes kept buffered ahead of the bit position (lineMarginBytes) */
+    size_t first; /* size of the first read; 0 once it is done */
     crx_fd fd;
     int error;
 };
@@ -322,7 +323,7 @@ struct TileDesc {
     uint32_t mdatQPDataSize;
     uint16_t mdatExtraSize;
     std::vector<CompDesc> comps;
-    std::vector<QStep> qStep;      /* per level */
+    std::vector<QStep> qStep; /* per level */
     std::vector<uint32_t> qStepData;
 };
 
@@ -330,11 +331,11 @@ struct TileDesc {
 struct Subband {
     const SubbandDesc *d;
     BandParam *bandParam;
-    int32_t *bandBuf;       /* one dequantised line */
-    int32_t kParam;         /* only for the old (qParam) format */
+    int32_t *bandBuf; /* one dequantised line */
+    int32_t kParam; /* only for the old (qParam) format */
     int32_t qParam;
     int64_t mdatOffset;
-  /* prefetched lines (threaded mode) */
+    /* prefetched lines (threaded mode) */
     int32_t *pre;
     int pre_count, pre_used;
 };
@@ -379,13 +380,19 @@ using namespace crx;
 struct crxfast_handle {
     crx_fd fd;
     std::string path;
-    std::string model; /* LibRaw idata.model, for the CTMD calls */
+    std::string model; /* camera model name from the CR3 maker note, for the CTMD calls */
     crxfast_info info;
     ImageDesc img;
     int64_t data_offset, data_size;
     int mdatHdrSize;
     int last_rs, last_re;
 };
+
+/* ---- native CR3 open (cr3open.cpp) */
+/* Parses the CR3 container and the Canon maker notes of h->fd, fills h->info, h->img, h->data_offset, h->data_size,
+ * h->mdatHdrSize and h->model. Throws ic::error: IC_E_IO for a read error, IC_E_FORMAT for a file that is not a usable
+ * CR3. */
+void crx_cr3_open(crxfast_handle *h);
 
 namespace crx {
 

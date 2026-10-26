@@ -7,87 +7,6 @@
 
 namespace crx {
 
-struct LibRawOpen : public LibRaw {
-    /* Fills h from LibRaw's CRX header; returns 0, or -1 when the file is not a usable CRX raw. */
-    int grab(crxfast_handle *h)
-    {
-        auto &u = libraw_internal_data.unpacker_data;
-        if (u.crx_track_selected < 0 || u.crx_track_selected >= LIBRAW_CRXTRACKS_MAXCOUNT) return -1;
-        crx_data_header_t hdr = u.crx_header[u.crx_track_selected];
-        if (u.data_size < (INT64)hdr.mdatHdrSize) return -1;
-        if (hdr.nPlanes == 4) {
-            hdr.f_width >>= 1;
-            hdr.f_height >>= 1;
-            hdr.tileWidth >>= 1;
-            hdr.tileHeight >>= 1;
-        }
-        ImageDesc &img = h->img;
-        img.version = hdr.version;
-        img.planeWidth = hdr.f_width;
-        img.planeHeight = hdr.f_height;
-        if (hdr.tileWidth < 0x16 || hdr.tileHeight < 0x16 || img.planeWidth > 0x7FFF || img.planeHeight > 0x7FFF)
-            return -1;
-        img.hdrTileWidth = hdr.tileWidth;
-        img.hdrTileHeight = hdr.tileHeight;
-        img.tileCols = (img.planeWidth + hdr.tileWidth - 1) / hdr.tileWidth;
-        img.tileRows = (img.planeHeight + hdr.tileHeight - 1) / hdr.tileHeight;
-        img.levels = hdr.imageLevels;
-        img.subbandCount = 3 * img.levels + 1;
-        img.nPlanes = hdr.nPlanes;
-        img.nBits = hdr.nBits;
-        img.encType = hdr.encType;
-        img.medianBits = hdr.medianBits;
-        img.cfaLayout = hdr.cfaLayout;
-        img.mdatOffset = u.data_offset + hdr.mdatHdrSize;
-        h->data_offset = u.data_offset;
-        h->data_size = u.data_size;
-        h->mdatHdrSize = hdr.mdatHdrSize;
-
-        crxfast_info &I = h->info;
-        memset(&I, 0, sizeof(I));
-        auto &S = imgdata.sizes;
-        I.raw_width = S.raw_width;
-        I.raw_height = S.raw_height;
-        I.plane_width = img.planeWidth;
-        I.plane_height = img.planeHeight;
-        I.cleft = S.raw_inset_crops[0].cleft;
-        I.ctop = S.raw_inset_crops[0].ctop;
-        I.cwidth = S.raw_inset_crops[0].cwidth;
-        I.cheight = S.raw_inset_crops[0].cheight;
-        I.left_margin = S.left_margin;
-        I.top_margin = S.top_margin;
-        I.width = S.width;
-        I.height = S.height;
-        I.nbits = hdr.nBits;
-        I.maximum = (1 << hdr.nBits) - 1;
-        I.cfa_layout = hdr.cfaLayout;
-        I.filters = imgdata.idata.filters;
-        I.black = imgdata.color.black;
-        for (int i = 0; i < 4; i++) {
-            I.cblack[i] = imgdata.color.cblack[i];
-            I.canon_black[i] = imgdata.makernotes.canon.ChannelBlackLevel[i];
-            I.cam_mul[i] = imgdata.color.cam_mul[i];
-            I.pre_mul[i] = imgdata.color.pre_mul[i];
-        }
-        I.canon_white = imgdata.makernotes.canon.NormalWhiteLevel;
-        for (int r = 0; r < 3; r++)
-            for (int c = 0; c < 4; c++) I.rgb_cam[r][c] = imgdata.color.rgb_cam[r][c];
-        for (int r = 0; r < 4; r++)
-            for (int c = 0; c < 3; c++) I.cam_xyz[r][c] = imgdata.color.cam_xyz[r][c];
-        I.levels = img.levels;
-        I.nplanes = img.nPlanes;
-        I.iso = (int)imgdata.other.iso_speed;
-        I.shutter = imgdata.other.shutter;
-        I.aperture = imgdata.other.aperture;
-        I.focal_len = imgdata.other.focal_len;
-        I.cr3_version = hdr.version;
-        I.enc_type = hdr.encType;
-        I.tiles_x = img.tileCols;
-        I.tiles_y = img.tileRows;
-        return 0;
-    }
-};
-
 /* Frees the plane buffers of every job when the decode leaves its scope, also by an exception. */
 struct JobsGuard {
     std::vector<PlaneJob> &jobs;
@@ -111,7 +30,7 @@ static void decode_rows(crxfast_handle *h, int rs, int re, int x0, int y0, int x
     if (img.encType == 3 || img.nPlanes != 4)
         throw ic::error(IC_E_FORMAT, "only 4-plane encType 0/1 CRX images are supported");
     TileDesc *tile = &img.tiles[0];
-    /* window rules of the patched LibRaw reference */
+    /* window rules of the reference decoder */
     if (re > tile->height) re = tile->height;
     rs &= ~7;
     if (rs < 0 || re > tile->height - 16) rs = 0;
@@ -316,22 +235,10 @@ CRXFAST_API ic_status crxfast_open(const char *path, crxfast_handle **out)
         h->fd = CRX_BADFD;
         h->path = path;
         h->last_rs = h->last_re = 0;
-        /* open the file first: LibRaw's own error for a missing file varies ("Image too big"), a missing or
-         * unreadable file is always IC_E_IO here */
+        /* open the file first: a missing or unreadable file is always IC_E_IO */
         h->fd = crx_fopen(path);
         if (h->fd == CRX_BADFD) throw ic::error(IC_E_IO, "cannot open file for reading");
-        {
-            LibRawOpen lr;
-            int r = lr.open_file(path);
-            if (r) {
-                ic_status st = r == LIBRAW_IO_ERROR              ? IC_E_IO
-                               : r == LIBRAW_UNSUFFICIENT_MEMORY ? IC_E_NOMEM
-                                                                 : IC_E_FORMAT;
-                throw ic::error(st, std::string("LibRaw open_file failed: ") + libraw_strerror(r));
-            }
-            if (lr.grab(h.get())) throw ic::error(IC_E_FORMAT, "not a CRX (CR3) raw or unsupported CRX header");
-            h->model = lr.imgdata.idata.model;
-        }
+        crx_cr3_open(h.get());
         std::vector<uint8_t> hdrBuf(h->mdatHdrSize);
         if (crx_pread(h->fd, hdrBuf.data(), h->mdatHdrSize, h->data_offset) != h->mdatHdrSize)
             throw ic::error(IC_E_IO, "short read of the CRX mdat header");
