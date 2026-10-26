@@ -59,7 +59,7 @@ void golombTop(const uint8_t *buf, uint64_t &bp, size_t lim, int32_t width, int3
     while (width-- > 0) {
         lineBuf[1] = lineBuf[0];
         uint32_t qp = readQP(buf, bp, lim, *kParam, err);
-        lineBuf[1] += -(int32_t)(qp & 1) ^ (int32_t)(qp >> 1);
+        lineBuf[1] = wadd32(lineBuf[1], -(int32_t)(qp & 1) ^ (int32_t)(qp >> 1));
         *kParam = predictK(*kParam, qp, 7);
         ++lineBuf;
     }
@@ -74,7 +74,7 @@ void golombNormal(const uint8_t *buf, uint64_t &bp, size_t lim, int32_t width, i
     while (width-- > 0) {
         lineBuf1[1] = crxPrediction(lineBuf1[0], lineBuf0[1], deltaH, lineBuf0[0] - lineBuf1[0]);
         uint32_t qp = readQP(buf, bp, lim, *kParam, err);
-        lineBuf1[1] += -(int32_t)(qp & 1) ^ (int32_t)(qp >> 1);
+        lineBuf1[1] = wadd32(lineBuf1[1], -(int32_t)(qp & 1) ^ (int32_t)(qp >> 1));
         if (width) {
             deltaH = lineBuf0[2] - lineBuf0[1];
             *kParam = predictK(*kParam, (qp + 2 * _abs(deltaH)) >> 1, 7);
