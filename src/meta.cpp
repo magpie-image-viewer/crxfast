@@ -820,6 +820,21 @@ std::string build_meta(const uint8_t *head, size_t n, int flags, crx_fd fd)
                 for (size_t i = 0; i < cf.size(); i++) s += (i ? "," : "") + std::to_string(cf[i]);
                 out.set("Canon_0x0099_010c", s + "]");
             }
+            /* the body and lens serial numbers (Exif BodySerialNumber 0xA431, LensSerialNumber 0xA435; ExifTool names
+             * the first SerialNumber) and the body firmware (Canon CanonFirmwareVersion 0x0007), as text */
+            static const struct {
+                uint16_t tag;
+                const char *key;
+            } SER[] = {{0xA431, "SerialNumber"}, {0xA435, "LensSerialNumber"}};
+            for (auto &t : SER)
+                if (const Entry *e = exif.find(t.tag)) {
+                    std::string v = py_text(e->v, e->n);
+                    if (!v.empty()) out.set(t.key, jstr(v));
+                }
+            if (const Entry *e = mn.find(0x0007)) {
+                std::string v = py_text(e->v, e->n);
+                if (!v.empty()) out.set("CanonFirmwareVersion", jstr(v));
+            }
         } catch (const Unsupported &) {}
         if (fd != CRX_BADFD && is_r5m2(model)) {
             crxfast_r5m2_meta m;

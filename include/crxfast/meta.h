@@ -48,7 +48,8 @@ extern "C" {
  * FocusBracketingFocusIncrement of the Canon FocusBracketingInfo directory; RawBitDepth, the bits per sample of the
  * CRX codec header (the CMP1 box of the moov box); the focal-plane resolution keys of the CMT2 Exif IFD
  * (FocalPlaneXResolution, FocalPlaneYResolution, FocalPlaneResolutionUnit as stored, ExifImageWidth,
- * ExifImageHeight); and Canon_0x0099_010c, the values of record 0x010c of the Custom Functions 2 directory as an
+ * ExifImageHeight); the body and lens serial numbers of the Exif IFD (SerialNumber, LensSerialNumber) and the body
+ * firmware of the maker notes (CanonFirmwareVersion), as text; and Canon_0x0099_010c, the values of record 0x010c of the Custom Functions 2 directory as an
  * array of unsigned integers. A key whose source is absent is left out. The CTMD keys need the file: the buffer form
  * (no file) leaves them out. */
 #define CRXFAST_META_MORE 0x2
