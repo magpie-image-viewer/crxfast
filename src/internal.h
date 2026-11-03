@@ -486,6 +486,44 @@ void render_window(const uint16_t *win, ptrdiff_t wstride, int wx0, int wy0, int
 int block_of_fd(crx_fd fd, uint8_t *buf, int cap, int *big_endian);
 bool is_r5m2_model(const std::string &model);
 int meta_of_fd(crx_fd fd, crxfast_r5m2_meta *meta);
+/* The CameraInfo block of the CTMD track with "absent" (CRXFAST_META_NA) and "present but inconsistent"
+ * (CRXFAST_META_MALFORMED) kept apart; 0, those two, or -2 on a read error. *why is a static reason text. */
+int camera_info_ex(crx_fd fd, std::vector<uint8_t> &ci, bool *be, const char **why);
+
+/* ---- AF tracking ring (afring.cpp) */
+/* The ring layouts, by body. 168: R1, R5 Mark II, R6 Mark III, R8 Mark II (12 records of 168 bytes); 128 R3 style: R3,
+ * R6 Mark II, R8, R50 (16 x 128, area and raw centre); 128 R5/R6: R5, R6 (16 x 128, area only); 64: R10 (32 x 64, raw
+ * centre only). */
+enum { AF_LAYOUT_NONE = 0, AF_LAYOUT_168 = 1, AF_LAYOUT_128_R3 = 2, AF_LAYOUT_128_R56 = 3, AF_LAYOUT_64 = 4 };
+const size_t AF_CAMINFO_SIZE = 4608; /* the CameraInfo block of every supported body */
+struct AfBody {
+    int layout;
+    uint8_t marker; /* R3-family record marker verified for this body, otherwise 0 */
+};
+/* The body behind a CMT1 Model text (whole-word suffix such as "EOS R5m2"); false for any body not in the table. */
+bool af_body_of_model(const std::string &model, AfBody *b);
+struct AfRecord {
+    uint64_t age_us; /* before the newest record, microseconds */
+    bool has_area, has_raw;
+    uint16_t area[4]; /* cx, cy, w, h */
+    int16_t raw[2];   /* x, y, relative to the AF image centre */
+    const char *target; /* "None", "Head", "Body", "Face", "Eye" or NULL */
+    int target_code; /* raw code, or -1 when the layout has no target field */
+};
+struct AfCrop {
+    bool has_margins;
+    uint16_t margins[4]; /* left, right, top, bottom */
+    bool has_aspect[5];
+    uint32_t aspect[5]; /* aspect code, cropped width, height, left, top */
+};
+/* Decodes the ring of the CameraInfo block ci[0, n) of a body of the given layout, newest first. 0 with at least one
+ * record in out, CRXFAST_META_NA when the block holds no usable record, CRXFAST_META_MALFORMED when the block does not
+ * fit the layout (size, header). *why is a static reason text for the two. */
+int af_ring_decode(int layout, uint8_t marker, const uint8_t *ci, size_t n, std::vector<AfRecord> &out,
+                   const char **why);
+/* The JSON text of the contract in crxfast/afring.h. */
+std::string af_history_json(int width, int height, const char *source, int layout, const AfCrop &crop,
+                            const std::vector<AfRecord> &recs);
 
 /* Runs fn(fd) on a file opened by path (the path forms of the exports); throws ic::error when the path is null
  * (IC_E_ARG) or the file cannot be opened (IC_E_IO), and closes the file also when fn throws. */

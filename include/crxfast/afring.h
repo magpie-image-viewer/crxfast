@@ -1,0 +1,125 @@
+/* SPDX-License-Identifier: LGPL-2.1-only */
+/* crxfast/afring.h - the Canon AF tracking ring of libcrxfast, ABI 2. Include crxfast/crxfast.h first or let this
+ * header do it. Distributed under the GNU Lesser General Public License version 2.1 only (see LICENSE and NOTICE.md). */
+#ifndef CRXFAST_AFRING_H
+#define CRXFAST_AFRING_H
+
+#include "crxfast/ctmd.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* AF history exists, but its coordinate frame cannot be established. */
+#define CRXFAST_AF_GEOMETRY_UNAVAILABLE 4
+
+/* ---- AF tracking history (the ring of the CameraInfo block) as JSON text
+ *
+ * Some Canon CameraInfo blocks (4608 bytes) contain a ring with capacity for 12, 16 or 32 AF tracking samples: areas
+ * and/or raw centre points. This call decodes available rings for drawing on the picture; a file may have no usable
+ * ring, and sample spacing and total duration can vary. It is on demand and optional: crxfast_open() and the metadata
+ * calls do not touch it,
+ * and a build or an older library without the export is simply asked by name (the symbol is absent).
+ *
+ *   crxfast_af_history_path(path, buf, cap, &length)
+ *
+ * The output is NUL terminated; *length (may be NULL) receives its length without the NUL; when cap is smaller than
+ * length + 1 nothing is copied, *length still receives the size needed and the call returns IC_E_SMALL (ask with buf
+ * NULL and cap 0, or retry; about 3 KB is typical, 32 records of the R10 about 2 KB, at most about 6 KB).
+ *
+ * Status (the value is the return value; *length is 0 for every status but IC_OK and IC_E_SMALL, and
+ * crxfast_last_error() has a reason text for every non-zero status):
+ *    0 IC_OK                    JSON written, "records" has at least one entry.
+ *    1 CRXFAST_META_NA          Unavailable, not an error: the data is not in this file, or this body is not
+ *                               supported. Specifically: the Model is not in the table of supported bodies; the file
+ *                               has no CameraInfo block in either CTMD or CMT3 (tag 0x000d); or the ring holds no
+ *                               usable record (empty ring, or only records of another layout).
+ *    4 CRXFAST_AF_GEOMETRY_UNAVAILABLE
+ *                               Usable ring records exist, but AFInfo2 is missing, empty, or has zero image dimensions,
+ *                               or valid nonzero AFInfo2 and AFInfo3 dimensions disagree. crxfast_last_error() is
+ *                               "AFInfo2 image dimensions unavailable" or
+ *                               "AFInfo2 and AFInfo3 image sizes differ; ring geometry is ambiguous", respectively.
+ *    3 CRXFAST_META_MALFORMED   The data is there but fails its checks, so nothing is decoded: a CTMD or CMT3 structure
+ *                               out of range, a CameraInfo block whose size is not 4608 bytes or whose header does not
+ *                               match the ring layout of the body, a big-endian CameraInfo, an AFInfo2 whose size
+ *                               field is wrong or whose value is truncated, a present CropInfo or AspectInfo
+ *                               with an incompatible TIFF type or truncated value, or a CR3 header without CMT1 or CMT3.
+ *   -1 IC_E_ARG                 path is NULL, cap is negative, or cap > 0 with buf NULL.
+ *   -3 IC_E_SMALL               buf is too small; *length has the size needed.
+ *   -4 IC_E_IO                  the file cannot be opened or read.
+ *   -5 IC_E_FORMAT              the file is not a CR3 (no "ftypcrx " box at the start).
+ * CRXFAST_E_CPU (-100) as for every export. The checks run in this order: arguments, file type, header blocks, body
+ * (Model), CameraInfo block, ring, AF image size, crop/aspect tags; the first that fails decides the status.
+ *
+ * Bodies and sources. The layout depends on the body: it is chosen from the Model of the CMT1 block, never guessed
+ * from the bytes, and the block header must then match it. Supported (Model ends in the whole word):
+ *    EOS R1, EOS R5m2, EOS R6 Mark III, EOS R8 Mark II  12 records of 168 bytes: area, raw point, target
+ *    EOS R3, EOS R6m2, EOS R8, EOS R50                  16 records of 128 bytes: area, raw point, target
+ *    EOS R10                                            32 records of 64 bytes: raw point only
+ *    EOS R5, EOS R6                                     16 records of 128 bytes: area only
+ * EOS R5 Mark II and EOS R6 Mark II are accepted aliases for EOS R5m2 and EOS R6m2, respectively.
+ * Any other body (RP, R, R7, R100, R6 V, R50 V, ...) is CRXFAST_META_NA, however much its block looks like one of these.
+ * Precedence for every supported body: the timed-metadata track CameraInfo ("ctmd") wins over CMT3 (tag 0x000d,
+ * "cmt3"). Only absence of CTMD CameraInfo allows CMT3 fallback. A malformed CTMD or CameraInfo is
+ * CRXFAST_META_MALFORMED, not a reason to fall back.
+ * Only the first CTMD sample is read. For multi-image RAW Burst CR3s, its association with later images is unverified.
+ *
+ * JSON (one object, no white space, keys in this order):
+ *   {"af_width":W,"af_height":H,"source":"ctmd"|"cmt3","layout":L,"crop":C,"records":[R,...]}
+ *   L        "168", "128r3", "128r56" or "64"; the layout describes which fields the body can carry.
+ *   C        {"margins":[left,right,top,bottom]|null,"aspect_code":int|null,"cropped_width":int|null,
+ *             "cropped_height":int|null,"cropped_left":int|null,"cropped_top":int|null}.
+ *            Values are the raw unsigned CropInfo (0x0098, TIFF SHORT, first four uint16 values) and AspectInfo
+ *            (0x009a, TIFF LONG, first five uint32 values) entries, in maker-note byte order. A missing tag is null;
+ *            missing trailing AspectInfo values are null, while present zeros remain zero. Present CropInfo needs
+ *            at least four values and AspectInfo at least one; extra values are not interpreted. No crop transform
+ *            is applied or implied; the mapping to a cropped or small-RAW image remains unverified.
+ *   W, H     integers: the AF image size of AFInfo2 (AFImageWidth, AFImageHeight), pixels, from the file, never
+ *            assumed. AFInfo3 is not used as a fallback: its relation to the ring coordinates is unverified.
+ *            If both AFInfo2 and valid AFInfo3 have nonzero dimensions but differ, this call returns geometry-unavailable;
+ *            AFInfo3 with missing, invalid or zero dimensions cannot corroborate the AFInfo2 size. The general
+ *            metadata reader instead lets AFInfo3 override AFInfo2. The coordinate frame of every point below is this
+ *            AF image as the sensor delivers it, landscape as W x H, origin at the top left, x to the right, y down,
+ *            one unit = one AF image pixel. The EXIF
+ *            Orientation is NOT applied. For an uncropped unrotated picture corresponding to the AF image, scale x
+ *            and width by picture width / W, and y and height by picture height / H, then apply the picture's EXIF
+ *            Orientation transformation to the geometry. Mapping to cropped or small-RAW pictures is unverified.
+ *   R        {"age_ms":A,"area":AREA|null,"raw":RAW|null,"target":T|null,"target_code":int|null}, newest first.
+ *   age_ms   number with exactly three decimals, >= 0: time before the newest listed usable record (the first record
+ *            is 0.000), from the 32-bit microsecond stamps of the records. Records are not de-duplicated: several
+ *            records can have the same age, and all are kept.
+ *            Ages never decrease along the list. The 128- and 64-byte layouts end at an adjacent step over 1 s.
+ *            The 168-byte layout has no 1 s cap: its modular steps are accumulated, including across wraps. A step
+ *            of half a counter cycle or more is ambiguous with forward time, so it ends the list. The result assumes
+ *            each accepted adjacent step is shorter than half a counter cycle; complete unseen wraps cannot be detected.
+ *   AREA     {"cx":int,"cy":int,"w":int,"h":int}: the tracked box, centre and size in AF image pixels. null when the
+ *            record has no box: w or h is 0, or a value is >= 8192 (not an area), or the layout has none (R10).
+ *            For layout "64", null means the area field is unsupported; it does not indicate subject absence.
+ *            No box is ever made up for zeros. A box may extend beyond the image.
+ *   RAW      {"x":int,"y":int}: the raw centre (meaning unverified), SIGNED and relative to the AF image centre:
+ *            the point on the AF image is (W/2 + x, H/2 + y). No IBIS correction is applied. null when the layout has
+ *            none (R5, R6). Raw values can be present even when area is null.
+ *            For the 64-byte layout (R10) a record with |x| or |y| above 4000 is junk and is dropped.
+ *   T        "None", "Head", "Body", "Face" or "Eye", the tracking target code (1 to 5) of the record; null when the
+ *            layout has none (R10, R5, R6) or the code is 0 (n/a) or not understood (e.g. 16 on some R6 Mark II
+ *            and R50 records). It is given independently of area: a record can have T "None" with an area.
+ *   target_code  the original target field (low nibble for 168-byte records, full byte for R3 family); null when
+ *            the layout has no target field. Unknown and zero codes are preserved.
+ * Area and raw are independent: each can be null while the other is set. A record with both null is never listed.
+ * The 168-byte validity test checks bytes 0, 1, 0x57 and 0x78. The R3-family marker must be 0x05 on R3, 0x0d on
+ * R6 II, R8 and R50; an out-of-range area makes the record ambiguous and it is skipped, including its raw point.
+ * A zero width or height alone does not invalidate its raw point. R3-family zero-area raw points are retained here,
+ * but the ExifTool fork skips those records, so their raw values have not been validated against that reference.
+ * Other R3-family variants are not decoded. R5/R6 zero-area records are omitted because their raw field is unknown.
+ * A missing R3-family marker ends the ring;
+ * invalid 168-byte records are skipped. R10 has only a first-record marker and a raw-coordinate plausibility bound,
+ * so an otherwise plausible zero-filled record cannot reliably be distinguished from a real duplicate.
+ */
+#define CRXFAST_AF_HISTORY_MAX_RECORDS 32
+
+CRXFAST_API ic_status crxfast_af_history_path(const char *path, char *buf, int32_t cap, int32_t *length);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -147,7 +147,7 @@ if(CRXFAST_JPEG)
 endif()
 
 # ---------------------------------------------------------------- libcrxfast
-add_library(crxfast SHARED src/api.cpp src/bitstream.cpp src/cr3open.cpp src/ctmd.cpp src/header.cpp src/io.cpp src/linedec.cpp
+add_library(crxfast SHARED src/api.cpp src/bitstream.cpp src/cr3open.cpp src/afring.cpp src/ctmd.cpp src/header.cpp src/io.cpp src/linedec.cpp
                               src/meta.cpp src/meta_tables.cpp src/plane.cpp src/qstep.cpp src/render.cpp src/shrink.cpp src/viewpass.cpp src/wavelet.cpp
                               src/isa_probe.cpp src/cpucheck.cpp)
 target_include_directories(crxfast PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -204,6 +204,11 @@ endif()
 # ---------------------------------------------------------------- tests
 if(CRXFAST_BUILD_TESTS)
   enable_testing()
+  add_executable(test_afring tests/test_afring.cpp src/afring.cpp)
+  target_include_directories(test_afring PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(test_afring PRIVATE crxfast imgcore::imgcore Threads::Threads)
+  add_test(NAME test_afring COMMAND test_afring)
+
   add_executable(test_prune tests/test_prune.cpp src/wavelet.cpp src/bitstream.cpp src/io.cpp src/linedec.cpp src/qstep.cpp)
   target_include_directories(test_prune PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_link_libraries(test_prune PRIVATE imgcore::imgcore Threads::Threads)
