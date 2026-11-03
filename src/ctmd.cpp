@@ -54,11 +54,14 @@ static bool box_at(const uint8_t *buf, size_t pos, size_t limit, Box *b)
 }
 
 /* First child of type `type` in the container buf[from, to), or false. */
-static bool find_child(const uint8_t *buf, size_t from, size_t to, uint32_t type, Box *out)
+static bool find_child(const uint8_t *buf, size_t from, size_t to, uint32_t type, Box *out, bool *bad)
 {
     for (size_t pos = from; pos < to;) {
         Box b;
-        if (!box_at(buf, pos, to, &b)) return false;
+        if (!box_at(buf, pos, to, &b)) {
+            *bad = true;
+            return false;
+        }
         if (b.type == type) {
             *out = b;
             return true;
@@ -71,42 +74,50 @@ static bool find_child(const uint8_t *buf, size_t from, size_t to, uint32_t type
 /* File offset and size of the first sample of the CTMD track, from the data of the moov box buf[0, n). The track is
  * the first trak whose stsd has a CTMD entry; its sample table gives the chunk offset (co64 or stco) and the size
  * (stsz). */
-static bool ctmd_sample(const uint8_t *buf, size_t n, int64_t *off, int64_t *size)
+static int ctmd_sample(const uint8_t *buf, size_t n, int64_t *off, int64_t *size)
 {
+    bool bad = false;
     for (size_t pos = 0; pos < n;) {
         Box trak;
-        if (!find_child(buf, pos, n, FOURCC_trak, &trak)) return false;
+        if (!find_child(buf, pos, n, FOURCC_trak, &trak, &bad)) return bad ? CRXFAST_META_MALFORMED : CRXFAST_META_NA;
         pos = trak.end;
         Box mdia, minf, stbl, stsd, stsz, co;
-        if (!find_child(buf, trak.data, trak.end, FOURCC_mdia, &mdia) ||
-            !find_child(buf, mdia.data, mdia.end, FOURCC_minf, &minf) ||
-            !find_child(buf, minf.data, minf.end, FOURCC_stbl, &stbl) ||
-            !find_child(buf, stbl.data, stbl.end, FOURCC_stsd, &stsd))
+        if (!find_child(buf, trak.data, trak.end, FOURCC_mdia, &mdia, &bad) ||
+            !find_child(buf, mdia.data, mdia.end, FOURCC_minf, &minf, &bad) ||
+            !find_child(buf, minf.data, minf.end, FOURCC_stbl, &stbl, &bad) ||
+            !find_child(buf, stbl.data, stbl.end, FOURCC_stsd, &stsd, &bad)) {
+            if (bad) return CRXFAST_META_MALFORMED;
             continue;
+        }
         /* stsd: version/flags 4, entry count 4, then the first entry: size 4, type 4 */
         if (stsd.end - stsd.data < 16 || rd32(buf + stsd.data + 12, true) != FOURCC_CTMD) continue;
-        if (!find_child(buf, stbl.data, stbl.end, FOURCC_stsz, &stsz) || stsz.end - stsz.data < 12) continue;
+        uint32_t entry_size = rd32(buf + stsd.data + 8, true);
+        if (!rd32(buf + stsd.data + 4, true) || entry_size < 8 || entry_size > stsd.end - stsd.data - 8)
+            return CRXFAST_META_MALFORMED;
+        if (!find_child(buf, stbl.data, stbl.end, FOURCC_stsz, &stsz, &bad) || stsz.end - stsz.data < 12)
+            return CRXFAST_META_MALFORMED;
+        if (!rd32(buf + stsz.data + 8, true)) return CRXFAST_META_MALFORMED;
         /* stsz: version/flags 4, uniform size 4, count 4, then one size per sample */
         uint32_t sz = rd32(buf + stsz.data + 4, true);
         if (!sz && stsz.end - stsz.data >= 16) sz = rd32(buf + stsz.data + 12, true);
-        if (!sz) continue;
+        if (!sz) return CRXFAST_META_MALFORMED;
         /* co64 / stco: version/flags 4, count 4, then the first offset */
-        if (find_child(buf, stbl.data, stbl.end, FOURCC_co64, &co)) {
-            if (co.end - co.data < 16) continue;
+        if (find_child(buf, stbl.data, stbl.end, FOURCC_co64, &co, &bad)) {
+            if (co.end - co.data < 16 || !rd32(buf + co.data + 4, true)) return CRXFAST_META_MALFORMED;
             uint64_t o = ((uint64_t)rd32(buf + co.data + 8, true) << 32) | rd32(buf + co.data + 12, true);
-            if (o >= (1ull << 62)) continue;
+            if (o >= (1ull << 62)) return CRXFAST_META_MALFORMED;
             *off = (int64_t)o;
-        } else if (find_child(buf, stbl.data, stbl.end, FOURCC_stco, &co)) {
-            if (co.end - co.data < 12) continue;
+        } else if (!bad && find_child(buf, stbl.data, stbl.end, FOURCC_stco, &co, &bad)) {
+            if (co.end - co.data < 12 || !rd32(buf + co.data + 4, true)) return CRXFAST_META_MALFORMED;
             *off = rd32(buf + co.data + 8, true);
-        } else continue;
+        } else return CRXFAST_META_MALFORMED;
         *size = sz;
-        return true;
+        return 0;
     }
-    return false;
+    return CRXFAST_META_NA;
 }
 
-/* The data of the moov box of the file, read whole. 0, CRXFAST_META_NA when absent or too large, -2 on a read error. */
+/* The data of the moov box, read whole: 0, NA when absent, MALFORMED when inconsistent or too large, -2 on I/O. */
 static int read_moov(crx_fd fd, std::vector<uint8_t> &moov)
 {
     int64_t pos = 0;
@@ -115,24 +126,24 @@ static int read_moov(crx_fd fd, std::vector<uint8_t> &moov)
         uint8_t hd[16];
         int64_t got = crx_pread(fd, hd, 16, pos);
         if (got < 0) return -2;
-        if (got < 8) return CRXFAST_META_NA;
+        if (got < 8) return got == 0 ? CRXFAST_META_NA : CRXFAST_META_MALFORMED;
         uint64_t size = rd32(hd, true);
         uint32_t type = rd32(hd + 4, true);
         uint64_t hdr = 8;
         if (size == 1) {
-            if (got < 16) return CRXFAST_META_NA;
+            if (got < 16) return CRXFAST_META_MALFORMED;
             size = ((uint64_t)rd32(hd + 8, true) << 32) | rd32(hd + 12, true);
             hdr = 16;
         }
-        if (size < hdr || size >= (1ull << 62))
-            return CRXFAST_META_NA; /* size 0 (to the end of the file) ends the scan */
+        if (size == 0) return CRXFAST_META_NA;
+        if (size < hdr || size >= (1ull << 62)) return CRXFAST_META_MALFORMED;
         if (type == FOURCC_moov) {
-            if (size - hdr > (uint64_t)CTMD_MOOV_MAX) return CRXFAST_META_NA;
+            if (size - hdr > (uint64_t)CTMD_MOOV_MAX) return CRXFAST_META_MALFORMED;
             moov.assign((size_t)(size - hdr), 0);
             if (moov.empty()) return CRXFAST_META_NA;
             got = crx_pread(fd, moov.data(), moov.size(), pos + (int64_t)hdr);
             if (got < 0) return -2;
-            return (size_t)got == moov.size() ? 0 : CRXFAST_META_NA;
+            return (size_t)got == moov.size() ? 0 : CRXFAST_META_MALFORMED;
         }
         pos += (int64_t)size;
     }
@@ -155,52 +166,105 @@ static int ctmd_get(crx_fd fd, int64_t off, const std::vector<uint8_t> &d, int64
     return got == n ? 0 : CRXFAST_META_NA;
 }
 
-/* The CameraInfo block of the file behind fd, and its TIFF byte order. 0, CRXFAST_META_NA or -2. */
-static int read_camera_info(crx_fd fd, std::vector<uint8_t> &ci, bool *be)
+/* The CameraInfo block of the file behind fd, and its TIFF byte order, with the two kinds of "no block" kept apart:
+ * 0 (ci and *be set), CRXFAST_META_NA when the file has no such data (no CTMD track, no type-8 record, no tag 0x000d),
+ * CRXFAST_META_MALFORMED when the CTMD data is there but inconsistent (a record list that does not add up, a bad TIFF
+ * header, an IFD or tag value out of range, a tag 0x000d that is not an undefined block of the expected size), or -2 on
+ * a read error. *why (may be NULL) gets a static text for the two non-zero, non-error statuses. */
+int camera_info_ex(crx_fd fd, std::vector<uint8_t> &ci, bool *be, const char **why)
 {
+    const char *w = "";
+    if (!why) why = &w;
     std::vector<uint8_t> moov;
+    *why = "no CTMD track";
     int rc = read_moov(fd, moov);
+    if (rc == CRXFAST_META_MALFORMED) *why = "CTMD container is malformed";
     if (rc) return rc;
     int64_t off, size;
-    if (!ctmd_sample(moov.data(), moov.size(), &off, &size) || size < 32) return CRXFAST_META_NA;
+    *why = "CTMD sample table is malformed";
+    rc = ctmd_sample(moov.data(), moov.size(), &off, &size);
+    if (rc) return rc;
+    if (size < 32) {
+        *why = "CTMD sample too short";
+        return CRXFAST_META_MALFORMED;
+    }
     std::vector<uint8_t> d((size_t)_min(size, (int64_t)CTMD_FIRST_READ));
     int64_t got = crx_pread(fd, d.data(), d.size(), off);
     if (got < 0) return -2;
+    if ((size_t)got != d.size()) {
+        *why = "CTMD sample is cut short";
+        return CRXFAST_META_MALFORMED;
+    }
     d.resize((size_t)got);
     /* the record list: a 12-byte little-endian header (u32 size, u16 type, 6 bytes); find the type-8 record */
     int64_t pos = 0, rs = 0;
     bool found = false;
-    while (pos + 12 <= (int64_t)d.size()) {
-        rs = rd32(d.data() + pos, false);
-        uint32_t rt = rd16(d.data() + pos + 4, false);
-        if (rs < 12 || pos + rs > size) return CRXFAST_META_NA;
+    while (pos < size) {
+        std::vector<uint8_t> header;
+        if (size - pos < 12 || (rc = ctmd_get(fd, off, d, pos, 12, header))) {
+            *why = "CTMD record header is cut short";
+            return rc < 0 ? rc : CRXFAST_META_MALFORMED;
+        }
+        rs = rd32(header.data(), false);
+        uint32_t rt = rd16(header.data() + 4, false);
+        if (rs < 12 || pos + rs > size) {
+            *why = "CTMD record list is inconsistent";
+            return CRXFAST_META_MALFORMED;
+        }
         if (rt == 8) {
             found = true;
             break;
         }
         pos += rs;
     }
-    if (!found) return CRXFAST_META_NA;
+    if (!found) {
+        *why = "no CTMD type-8 record";
+        return CRXFAST_META_NA;
+    }
     int64_t t = pos + 20; /* the TIFF header follows 8 bytes after the record header */
     std::vector<uint8_t> hd, cnt, ent;
-    if ((rc = ctmd_get(fd, off, d, t, 8, hd))) return rc;
+    *why = "CTMD maker-note TIFF data is out of range";
+    if (t + 8 > pos + rs) return CRXFAST_META_MALFORMED;
+    if ((rc = ctmd_get(fd, off, d, t, 8, hd))) return rc == CRXFAST_META_NA ? CRXFAST_META_MALFORMED : rc;
     if (hd[0] == 'I' && hd[1] == 'I') *be = false;
     else if (hd[0] == 'M' && hd[1] == 'M') *be = true;
-    else return CRXFAST_META_NA;
+    else {
+        *why = "CTMD maker note is not TIFF";
+        return CRXFAST_META_MALFORMED;
+    }
+    if (rd16(hd.data() + 2, *be) != 42) return CRXFAST_META_MALFORMED;
     int64_t ifd = t + rd32(hd.data() + 4, *be);
-    if ((rc = ctmd_get(fd, off, d, ifd, 2, cnt))) return rc;
-    int64_t n = _min((int64_t)rd16(cnt.data(), *be), (int64_t)CTMD_IFD_MAX);
-    if ((rc = ctmd_get(fd, off, d, ifd + 2, 12 * n, ent))) return rc;
+    if (ifd < t + 8 || ifd + 2 > pos + rs) return CRXFAST_META_MALFORMED;
+    if ((rc = ctmd_get(fd, off, d, ifd, 2, cnt))) return rc == CRXFAST_META_NA ? CRXFAST_META_MALFORMED : rc;
+    int64_t n = rd16(cnt.data(), *be);
+    if (n > CTMD_IFD_MAX || ifd + 2 + 12 * n > pos + rs) return CRXFAST_META_MALFORMED;
+    if ((rc = ctmd_get(fd, off, d, ifd + 2, 12 * n, ent))) return rc == CRXFAST_META_NA ? CRXFAST_META_MALFORMED : rc;
     for (int64_t k = 0; k < n; k++) {
         const uint8_t *e = ent.data() + 12 * k;
         if (rd16(e, *be) != 0x000D) continue;
         uint32_t typ = rd16(e + 2, *be), count = rd32(e + 4, *be);
         int64_t val = rd32(e + 8, *be);
-        if (typ != 7 || count < CAMINFO_MIN || count > CAMINFO_MAX || t + val + (int64_t)count > pos + rs)
-            return CRXFAST_META_NA;
-        return ctmd_get(fd, off, d, t + val, count, ci);
+        if (typ != 7 || count < CAMINFO_MIN || count > CAMINFO_MAX || val < 8 || t + val + (int64_t)count > pos + rs) {
+            *why = "CTMD tag 0x000d is not a CameraInfo block of a valid size";
+            return CRXFAST_META_MALFORMED;
+        }
+        rc = ctmd_get(fd, off, d, t + val, count, ci);
+        if (rc == CRXFAST_META_NA) {
+            *why = "CTMD CameraInfo block is cut short";
+            return CRXFAST_META_MALFORMED;
+        }
+        return rc;
     }
+    *why = "no tag 0x000d in the CTMD maker note";
     return CRXFAST_META_NA;
+}
+
+/* The same without the distinction (the metadata calls of ctmd.h): a malformed CTMD counts as no data. 0,
+ * CRXFAST_META_NA or -2. */
+static int read_camera_info(crx_fd fd, std::vector<uint8_t> &ci, bool *be)
+{
+    int rc = camera_info_ex(fd, ci, be, nullptr);
+    return rc == CRXFAST_META_MALFORMED ? CRXFAST_META_NA : rc;
 }
 
 /* Decodes a CameraInfo block (at least CAMINFO_MIN bytes, which covers every offset below) of byte order be. */

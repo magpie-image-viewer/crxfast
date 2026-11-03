@@ -1,0 +1,235 @@
+/* SPDX-License-Identifier: LGPL-2.1-only */
+/* crxfast afring.cpp - the ring of AF tracking records of the Canon CameraInfo block (crxfast/afring.h).
+ *
+ * The decoder works on the 4608-byte CameraInfo block alone and knows four ring layouts; which one applies is decided
+ * by the body (the Model of the CMT1 block), never by guessing from the bytes, and the block header must then agree
+ * with it. The layouts were worked out by the ExifTool fork research of the Magpie project (offsets and validity
+ * rules as facts); the code here is written from those facts alone.
+ *
+ * Distributed under the GNU Lesser General Public License version 2.1 only (see LICENSE and NOTICE.md).
+ */
+#include "internal.h"
+
+namespace crx {
+
+namespace {
+
+CRX_INLINE uint32_t le16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+CRX_INLINE uint32_t le32(const uint8_t *p)
+{ return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+CRX_INLINE int16_t les16(const uint8_t *p)
+{
+    uint32_t v = le16(p);
+    return (int16_t)(v < 0x8000 ? (int)v : (int)v - 0x10000);
+}
+
+const uint32_t AREA_LIMIT = 8192;       /* an area value at or above this is not a pixel size or position */
+const uint32_t TIME_STEP_MAX = 1000000; /* maximum adjacent step for the 128- and 64-byte layouts, microseconds */
+const int RAW_LIMIT_64 = 4000;          /* the 64-byte layout has no other validity test: |x| or |y| above is junk */
+
+const char *const TARGET_NAME[6] = {nullptr, "None", "Head", "Body", "Face", "Eye"};
+/* A target code 1 to 5 as its name; 0 (n/a) and anything else is NULL. */
+const char *target_of(unsigned code) { return code >= 1 && code <= 5 ? TARGET_NAME[code] : nullptr; }
+
+/* The model ends in `tail` as a whole word. */
+bool ends_word(const std::string &m, const char *tail)
+{
+    size_t n = strlen(tail);
+    if (m.size() < n || m.compare(m.size() - n, n, tail) != 0) return false;
+    return m.size() == n || !isalnum((unsigned char)m[m.size() - n - 1]);
+}
+
+struct BodyRow {
+    const char *tail;
+    int layout;
+    uint8_t marker;
+};
+/* Every body of which the ring layout was verified on sample files. A body that is not here is unsupported, however
+ * much its block looks like one of the layouts. */
+const BodyRow BODIES[] = {
+    {"EOS R1", AF_LAYOUT_168, 0},         {"EOS R5m2", AF_LAYOUT_168, 0},
+    {"EOS R5 Mark II", AF_LAYOUT_168, 0}, {"EOS R6 Mark III", AF_LAYOUT_168, 0},
+    {"EOS R8 Mark II", AF_LAYOUT_168, 0}, {"EOS R3", AF_LAYOUT_128_R3, 0x05},
+    {"EOS R6m2", AF_LAYOUT_128_R3, 0x0d}, {"EOS R6 Mark II", AF_LAYOUT_128_R3, 0x0d},
+    {"EOS R8", AF_LAYOUT_128_R3, 0x0d},   {"EOS R50", AF_LAYOUT_128_R3, 0x0d},
+    {"EOS R5", AF_LAYOUT_128_R56, 0},     {"EOS R6", AF_LAYOUT_128_R56, 0},
+    {"EOS R10", AF_LAYOUT_64, 0},
+};
+
+} // namespace
+
+bool af_body_of_model(const std::string &model, AfBody *b)
+{
+    for (const BodyRow &r : BODIES)
+        if (ends_word(model, r.tail)) {
+            b->layout = r.layout;
+            b->marker = r.marker;
+            return true;
+        }
+    return false;
+}
+
+int af_ring_decode(int layout, uint8_t marker, const uint8_t *ci, size_t n, std::vector<AfRecord> &out,
+                   const char **why)
+{
+    out.clear();
+    size_t start = 0, rsz = 0, count = 0;
+    uint8_t h1 = 0;
+    switch (layout) {
+    case AF_LAYOUT_168: start = 2, rsz = 168, count = 12, h1 = 0xbb; break;
+    case AF_LAYOUT_128_R3:
+    case AF_LAYOUT_128_R56: start = 0x24, rsz = 128, count = 16, h1 = 0xcc; break;
+    case AF_LAYOUT_64: start = 0x24, rsz = 64, count = 32, h1 = 0xcc; break;
+    default: *why = "no AF ring layout"; return CRXFAST_META_NA;
+    }
+    if (!ci || n != AF_CAMINFO_SIZE) {
+        *why = "CameraInfo block is not 4608 bytes";
+        return CRXFAST_META_MALFORMED;
+    }
+    if (ci[0] != 0xbb || ci[1] != h1) {
+        *why = "CameraInfo header does not match the AF ring layout of the body";
+        return CRXFAST_META_MALFORMED;
+    }
+    if (layout == AF_LAYOUT_64 && ci[start] != 0x07) { /* the marker of the first record stands for the ring */
+        *why = "no AF ring record";
+        return CRXFAST_META_NA;
+    }
+    bool have = false;
+    uint32_t t_prev = 0;
+    uint64_t age_us = 0;
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *r = ci + start + i * rsz;
+        AfRecord rec;
+        memset(&rec, 0, sizeof rec);
+        rec.target_code = -1;
+        uint32_t t = 0;
+        bool ring_end = false;
+        switch (layout) {
+        case AF_LAYOUT_168:
+            /* a record of another layout (older firmware, some frames without AF movement) is skipped */
+            if (r[0] != 0x15 || r[1] > 1 || r[0x57] != 0 || r[0x78] != 0) continue;
+            t = le32(r + 8);
+            break;
+        case AF_LAYOUT_128_R3:
+            if (r[0] != marker) { /* the ring ends at the first record without the body's verified marker */
+                ring_end = true;
+                break;
+            }
+            t = le32(r + 8);
+            break;
+        case AF_LAYOUT_128_R56: t = le32(r + 0x0c); break;
+        default: t = le32(r + 8); break;
+        }
+        if (ring_end) break;
+        /* A modular backward step of half a counter cycle or more is indistinguishable from a forward time. */
+        uint32_t step = have ? (uint32_t)(t_prev - t) : 0;
+        if (have && (layout == AF_LAYOUT_168 ? step >= 0x80000000u : step > TIME_STEP_MAX)) break;
+        switch (layout) {
+        case AF_LAYOUT_168: {
+            uint32_t a[4];
+            for (int k = 0; k < 4; k++) a[k] = le16(r + 0x94 + 2 * k);
+            rec.has_area =
+                a[2] && a[3] && a[0] < AREA_LIMIT && a[1] < AREA_LIMIT && a[2] < AREA_LIMIT && a[3] < AREA_LIMIT;
+            if (rec.has_area)
+                for (int k = 0; k < 4; k++) rec.area[k] = (uint16_t)a[k];
+            rec.has_raw = true;
+            rec.raw[0] = les16(r + 0x70);
+            rec.raw[1] = les16(r + 0x72);
+            rec.target_code = r[0x8f] & 0x0f;
+            rec.target = target_of(rec.target_code);
+            break;
+        }
+        case AF_LAYOUT_128_R3: {
+            uint32_t a[4];
+            for (int k = 0; k < 4; k++) a[k] = le16(r + 0x4e + 2 * k);
+            /* a value that cannot be an area marks a record of another layout, whose raw centre is not trusted */
+            if (a[0] >= AREA_LIMIT || a[1] >= AREA_LIMIT || a[2] >= AREA_LIMIT || a[3] >= AREA_LIMIT) continue;
+            rec.has_area = a[2] && a[3];
+            if (rec.has_area)
+                for (int k = 0; k < 4; k++) rec.area[k] = (uint16_t)a[k];
+            rec.has_raw = true;
+            rec.raw[0] = les16(r + 0x70);
+            rec.raw[1] = les16(r + 0x72);
+            rec.target_code = r[0x42];
+            rec.target = target_of(rec.target_code);
+            break;
+        }
+        case AF_LAYOUT_128_R56: {
+            uint32_t a[4];
+            for (int k = 0; k < 4; k++) a[k] = le16(r + 0x46 + 2 * k);
+            if (a[0] >= AREA_LIMIT || a[1] >= AREA_LIMIT || a[2] >= AREA_LIMIT || a[3] >= AREA_LIMIT) continue;
+            if (!a[2] || !a[3]) continue;
+            rec.has_area = true;
+            for (int k = 0; k < 4; k++) rec.area[k] = (uint16_t)a[k];
+            break;
+        }
+        default: {
+            int x = les16(r + 0x30), y = les16(r + 0x32);
+            if (x > RAW_LIMIT_64 || x < -RAW_LIMIT_64 || y > RAW_LIMIT_64 || y < -RAW_LIMIT_64) continue;
+            rec.has_raw = true;
+            rec.raw[0] = (int16_t)x;
+            rec.raw[1] = (int16_t)y;
+            break;
+        }
+        }
+        if (!rec.has_area && !rec.has_raw) continue;
+        have = true;
+        t_prev = t;
+        age_us += step;
+        rec.age_us = age_us;
+        out.push_back(rec);
+    }
+    if (out.empty()) {
+        *why = "no valid AF ring record";
+        return CRXFAST_META_NA;
+    }
+    return 0;
+}
+
+std::string af_history_json(int width, int height, const char *source, int layout, const AfCrop &crop,
+                            const std::vector<AfRecord> &recs)
+{
+    const char *layout_name = layout == AF_LAYOUT_168       ? "168"
+                              : layout == AF_LAYOUT_128_R3  ? "128r3"
+                              : layout == AF_LAYOUT_128_R56 ? "128r56"
+                                                            : "64";
+    std::string s = "{\"af_width\":" + std::to_string(width) + ",\"af_height\":" + std::to_string(height) +
+                    ",\"source\":\"" + source + "\",\"layout\":\"" + layout_name + "\",\"crop\":{\"margins\":";
+    if (crop.has_margins) {
+        s += "[";
+        for (int i = 0; i < 4; i++) s += (i ? "," : "") + std::to_string(crop.margins[i]);
+        s += "]";
+    } else s += "null";
+    const char *keys[] = {"aspect_code", "cropped_width", "cropped_height", "cropped_left", "cropped_top"};
+    for (int i = 0; i < 5; i++) {
+        s += ",\"";
+        s += keys[i];
+        s += "\":";
+        s += crop.has_aspect[i] ? std::to_string(crop.aspect[i]) : "null";
+    }
+    s += "},\"records\":[";
+    char b[160];
+    for (size_t i = 0; i < recs.size(); i++) {
+        const AfRecord &r = recs[i];
+        snprintf(b, sizeof b, "%s{\"age_ms\":%llu.%03u,\"area\":", i ? "," : "", (unsigned long long)(r.age_us / 1000),
+                 (unsigned)(r.age_us % 1000));
+        s += b;
+        if (r.has_area) {
+            snprintf(b, sizeof b, "{\"cx\":%u,\"cy\":%u,\"w\":%u,\"h\":%u}", (unsigned)r.area[0], (unsigned)r.area[1],
+                     (unsigned)r.area[2], (unsigned)r.area[3]);
+            s += b;
+        } else s += "null";
+        if (r.has_raw) {
+            snprintf(b, sizeof b, ",\"raw\":{\"x\":%d,\"y\":%d}", (int)r.raw[0], (int)r.raw[1]);
+            s += b;
+        } else s += ",\"raw\":null";
+        s += ",\"target\":";
+        s += r.target ? std::string("\"") + r.target + "\"" : "null";
+        s += ",\"target_code\":";
+        s += r.target_code >= 0 ? std::to_string(r.target_code) : "null";
+        s += "}";
+    }
+    return s + "]}";
+}
+
+} // namespace crx

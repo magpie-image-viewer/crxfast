@@ -8,6 +8,7 @@
  *
  * Distributed under the GNU Lesser General Public License version 2.1 only (see LICENSE and NOTICE.md).
  */
+#include "crxfast/afring.h"
 #include "crxfast/meta.h"
 
 #include "internal.h"
@@ -900,6 +901,100 @@ void check_args(int32_t flags, char *buf, int32_t cap)
     ic::require(cap >= 0 && !(cap > 0 && !buf), "invalid buffer");
 }
 
+
+/* ---- AF tracking history (crxfast/afring.h) */
+
+/* A non-OK status of the AF history: the reason text goes to crxfast_last_error(), *length is 0. */
+ic_status af_fail(int status, const char *why, int32_t *length)
+{
+    if (length) *length = 0;
+    ic::set_error(why);
+    return (ic_status)status;
+}
+
+/* The AF history of the file behind fd as JSON text, by the buf / cap / length protocol. See crxfast/afring.h for the
+ * statuses and the order of the checks. */
+ic_status af_history(crx_fd fd, char *buf, int32_t cap, int32_t *length)
+{
+    std::vector<uint8_t> head = read_head(fd);
+    if (head.size() < 12 || memcmp(head.data() + 4, "ftypcrx ", 8)) throw ic::error(IC_E_FORMAT, "not a CR3 file");
+    Tiff ifd0, mn;
+    try {
+        ifd0 = parse_tiff(head.data(), head.size(), "CMT1");
+        mn = parse_tiff(head.data(), head.size(), "CMT3");
+    } catch (const Unsupported &u) {
+        return af_fail(CRXFAST_META_MALFORMED, u.why.c_str(), length);
+    }
+    const Entry *me = ifd0.find(0x110);
+    AfBody body;
+    if (!me || !af_body_of_model(py_text(me->v, me->n), &body))
+        return af_fail(CRXFAST_META_NA, "the body is not supported (no AF ring layout verified for this Model)",
+                       length);
+    /* A present CTMD CameraInfo takes precedence for every body; only absence permits CMT3 fallback. */
+    std::vector<uint8_t> ci;
+    const char *source = nullptr;
+    bool be = false;
+    const char *why = "";
+    int rc = camera_info_ex(fd, ci, &be, &why);
+    if (rc < 0) throw ic::error(IC_E_IO, "read error in the CTMD track");
+    if (rc == CRXFAST_META_MALFORMED) return af_fail(rc, why, length);
+    if (rc == 0) {
+        if (be) return af_fail(CRXFAST_META_MALFORMED, "CTMD CameraInfo is big-endian", length);
+        source = "ctmd";
+    }
+    if (!source) {
+        const Entry *e = mn.find(0x000D);
+        if (!e) return af_fail(CRXFAST_META_NA, "no CameraInfo in the CTMD track or the CMT3 maker note", length);
+        if (mn.be || (e->typ != 7 && e->typ != 1))
+            return af_fail(CRXFAST_META_MALFORMED, "CMT3 tag 0x000d is not a little-endian byte block", length);
+        ci.assign(e->v, e->v + e->n);
+        source = "cmt3";
+    }
+    std::vector<AfRecord> recs;
+    rc = af_ring_decode(body.layout, body.marker, ci.data(), ci.size(), recs, &why);
+    if (rc) return af_fail(rc, why, length);
+    /* the AF image size of AFInfo2: the frame of the coordinates, never assumed */
+    const Entry *af = mn.find(0x0026);
+    if (!af) return af_fail(CRXFAST_AF_GEOMETRY_UNAVAILABLE, "AFInfo2 image dimensions unavailable", length);
+    if (mn.be) return af_fail(CRXFAST_META_MALFORMED, "AFInfo2 is big-endian", length);
+    if (af->n >= 4 && !ld32(af->v, false))
+        return af_fail(CRXFAST_AF_GEOMETRY_UNAVAILABLE, "AFInfo2 image dimensions unavailable", length);
+    if (!valid(mn, 0x0026) || af->n < 16) return af_fail(CRXFAST_META_MALFORMED, "AFInfo2 is malformed", length);
+    int width = (int)ld16(af->v + 12, false), height = (int)ld16(af->v + 14, false);
+    if (!width || !height)
+        return af_fail(CRXFAST_AF_GEOMETRY_UNAVAILABLE, "AFInfo2 image dimensions unavailable", length);
+    const Entry *af3 = valid(mn, 0x003c);
+    if (af3 && af3->n >= 16) {
+        int width3 = (int)ld16(af3->v + 12, false), height3 = (int)ld16(af3->v + 14, false);
+        if (width3 && height3 && (width3 != width || height3 != height))
+            return af_fail(CRXFAST_AF_GEOMETRY_UNAVAILABLE,
+                           "AFInfo2 and AFInfo3 image sizes differ; ring geometry is ambiguous", length);
+    }
+    AfCrop crop = {};
+    if (const Entry *e = mn.find(0x0098)) {
+        if (e->typ != 3 || e->n < 8 || e->n % 2)
+            return af_fail(CRXFAST_META_MALFORMED, "CropInfo is not a complete uint16 margin array", length);
+        crop.has_margins = true;
+        for (int i = 0; i < 4; i++) crop.margins[i] = (uint16_t)ld16(e->v + 2 * i, mn.be);
+    }
+    if (const Entry *e = mn.find(0x009a)) {
+        if (e->typ != 4 || e->n < 4 || e->n % 4)
+            return af_fail(CRXFAST_META_MALFORMED, "AspectInfo is not a complete uint32 array", length);
+        for (size_t i = 0; i < 5 && 4 * i < e->n; i++) {
+            crop.has_aspect[i] = true;
+            crop.aspect[i] = ld32(e->v + 4 * i, mn.be);
+        }
+    }
+    std::string text = af_history_json(width, height, source, body.layout, crop, recs);
+    if (length) *length = (int32_t)text.size();
+    if ((size_t)cap < text.size() + 1) {
+        ic::set_error("buffer too small for the AF history text");
+        return IC_E_SMALL;
+    }
+    memcpy(buf, text.c_str(), text.size() + 1);
+    return IC_OK;
+}
+
 } // namespace
 
 } // namespace crx
@@ -938,6 +1033,15 @@ CRXFAST_API ic_status crxfast_read_meta_path(const char *path, int32_t flags, ch
             std::vector<uint8_t> head = crx::read_head(fd);
             return crx::deliver(head.data(), head.size(), flags, fd, buf, cap, length);
         });
+    });
+}
+
+CRXFAST_API ic_status crxfast_af_history_path(const char *path, char *buf, int32_t cap, int32_t *length)
+{
+    return crx_api([&]() -> ic_status {
+        if (length) *length = 0;
+        ic::require(cap >= 0 && !(cap > 0 && !buf), "invalid buffer");
+        return with_path(path, [&](crx_fd fd) { return crx::af_history(fd, buf, cap, length); });
     });
 }
 

@@ -27,6 +27,9 @@ extern "C" {
  * instead of 3 ms) cannot, so their caller checks the Model.
  */
 #define CRXFAST_META_NA 1
+/* Status of crxfast_af_history_path (crxfast/afring.h) only: the data is there but fails its checks. The metadata
+ * calls of this header fold it into CRXFAST_META_NA. */
+#define CRXFAST_META_MALFORMED 3
 
 /* crxfast_r5m2_meta.valid bits: the field is present (zero PowerOnTime, CaptureTime and file numbers count as
  * absent, as in ExifTool; the directory number, burst shot number and stabilization mode are present whenever the

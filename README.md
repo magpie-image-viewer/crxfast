@@ -78,7 +78,8 @@ With the reference option, `LIBRAW_NOTHREADS` changes the layout of the LibRaw c
 
 ## API
 
-See [include/crxfast/crxfast.h](include/crxfast/crxfast.h) (and `crxfast/ctmd.h`) for the full
+See [include/crxfast/crxfast.h](include/crxfast/crxfast.h), [crxfast/ctmd.h](include/crxfast/ctmd.h)
+and [crxfast/afring.h](include/crxfast/afring.h) for the full
 description. ABI 2: every call returns an `ic_status` of [imgcore](https://github.com/magpie-image-viewer/imgcore)
 (`IC_OK` 0, `IC_E_ARG` -1, `IC_E_NOMEM` -2, `IC_E_IO` -4, `IC_E_FORMAT` -5, `IC_E_DECODE` -6, ...), images and
 boxes are `ic_image` and `ic_box`.
@@ -104,6 +105,9 @@ ic_status crxfast_get_r5m2_meta(const crxfast_handle *h, crxfast_r5m2_meta *meta
 ic_status crxfast_camera_info_path(const char *path, uint8_t *buf, int32_t cap,
                                    int32_t *length, int32_t *big_endian);
 ic_status crxfast_r5m2_meta_path(const char *path, crxfast_r5m2_meta *meta);
+
+/* Optional Canon AF history as JSON (crxfast/afring.h); queried on demand */
+ic_status crxfast_af_history_path(const char *path, char *buf, int32_t cap, int32_t *length);
 ```
 
 - Coordinates are sensor coordinates (`raw_width` x `raw_height`, margins included) and must be
@@ -150,6 +154,12 @@ ic_status crxfast_r5m2_meta_path(const char *path, crxfast_r5m2_meta *meta);
   ExifTool; `crxfast_last_error()` has the reason. The value tables are generated from ExifTool's Canon tables by
   `tools/gen_meta_tables.pl` (see [NOTICE.md](NOTICE.md)); building needs neither Perl nor ExifTool. No new struct and no ABI change:
   the ABI version stays 2.
+
+- Canon AF history: `crxfast_af_history_path()` returns the available ring records, AF-image dimensions,
+  source, layout and crop metadata as JSON. It reports absent, malformed and geometry-unavailable states
+  separately; see [include/crxfast/afring.h](include/crxfast/afring.h) for the schema, supported bodies
+  and limitations. The raw-centre meaning and crop mapping are unverified. Multi-image RAW Burst files
+  use only the first CTMD sample; its association with later images is unverified.
 
 - Shrink of the finest wavelet level: `crxfast_shrink_hf(in, params, out)` takes a decoded Bayer mosaic (a full decode
   of a window, `IC_U16` `IC_CFA_RGGB`) and a `crxfast_shrink_params` (parameters version 1: CFA layout, mosaic origin,
