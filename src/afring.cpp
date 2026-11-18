@@ -3,9 +3,10 @@
  *
  * The decoder works on the 4608-byte CameraInfo block alone and knows five ring layouts; which one applies is decided
  * by the body (the Model of the CMT1 block), never by guessing from the bytes, and the block header must then agree
- * with it. The layouts were worked out by the ExifTool fork research of the Magpie project (offsets and validity
- * rules as facts); the code here is written from those facts alone. The R7 layout is unvalidated reverse engineering
- * of the Magpie project (44 sample files, timing only; see af_ring_decode_r7).
+ * with it (the R7 record size, 64 or 128 bytes, is then read from the bytes; see af_ring_decode_r7). The layouts were
+ * worked out by the ExifTool fork research of the Magpie project (offsets and validity rules as facts); the code here
+ * is written from those facts alone. The R7 layout is unvalidated reverse engineering of the Magpie project (44 sample
+ * files, timing only; see af_ring_decode_r7).
  *
  * Distributed under the GNU Lesser General Public License version 2.1 only (see LICENSE and NOTICE.md).
  */

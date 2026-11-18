@@ -53,7 +53,8 @@ extern "C" {
  * (Model), CameraInfo block, ring, AF image size, crop/aspect tags; the first that fails decides the status.
  *
  * Bodies and sources. The layout depends on the body: it is chosen from the Model of the CMT1 block, never guessed
- * from the bytes, and the block header must then match it. Supported (Model ends in the whole word):
+ * from the bytes, and the block header must then match it (only the R7 record size is read from the bytes, see
+ * layout "r7"). Supported (Model ends in the whole word):
  *    EOS R1, EOS R5m2, EOS R6 Mark III, EOS R8 Mark II  12 records of 168 bytes: area, raw point, target
  *    EOS R3, EOS R6m2, EOS R8, EOS R50                  16 records of 128 bytes: area, raw point, target
  *    EOS R10                                            32 records of 64 bytes: raw point only
@@ -96,15 +97,15 @@ extern "C" {
  *            of half a counter cycle or more is ambiguous with forward time, so it ends the list. The result assumes
  *            each accepted adjacent step is shorter than half a counter cycle; complete unseen wraps cannot be detected.
  *   AREA     {"cx":int,"cy":int,"w":int,"h":int}: the tracked box, centre and size in AF image pixels. null when the
- *            record has no box: w or h is 0, or a value is >= 8192 (not an area), or the layout has none (R10).
+ *            record has no box: w or h is 0, or a value is >= 8192 (not an area), or the layout has none (R10, R7).
  *            For layout "64", null means the area field is unsupported; it does not indicate subject absence.
  *            No box is ever made up for zeros. A box may extend beyond the image.
  *   RAW      {"x":int,"y":int}: the raw centre (meaning unverified), SIGNED and relative to the AF image centre:
  *            the point on the AF image is (W/2 + x, H/2 + y). No IBIS correction is applied. null when the layout has
- *            none (R5, R6). Raw values can be present even when area is null.
+ *            none (R5, R6, R7). Raw values can be present even when area is null.
  *            For the 64-byte layout (R10) a record with |x| or |y| above 4000 is junk and is dropped.
  *   T        "None", "Head", "Body", "Face" or "Eye", the tracking target code (1 to 5) of the record; null when the
- *            layout has none (R10, R5, R6) or the code is 0 (n/a) or not understood (e.g. 16 on some R6 Mark II
+ *            layout has none (R10, R5, R6, R7) or the code is 0 (n/a) or not understood (e.g. 16 on some R6 Mark II
  *            and R50 records). It is given independently of area: a record can have T "None" with an area.
  *   target_code  the original target field (low nibble for 168-byte records, full byte for R3 family); null when
  *            the layout has no target field. Unknown and zero codes are preserved.
@@ -128,7 +129,8 @@ extern "C" {
  * and the call returns CRXFAST_META_NA. A first record without the marker is CRXFAST_META_NA. The ring ends at the
  * first record whose marker or type byte differs from the first record's, or at an adjacent step over 1 s, as for the
  * other 128- and 64-byte layouts. Partly filled R7 rings were not in the sample set; a partly filled 64-byte ring is
- * refused as ambiguous.
+ * refused as ambiguous. All 44 sample files had the ring in the CTMD track; the CMT3 fallback for the R7 is
+ * implemented as for the other bodies but not seen on a real file.
  */
 #define CRXFAST_AF_HISTORY_MAX_RECORDS 32
 
