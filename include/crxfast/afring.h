@@ -16,10 +16,10 @@ extern "C" {
 /* ---- AF tracking history (the ring of the CameraInfo block) as JSON text
  *
  * Some Canon CameraInfo blocks (4608 bytes) contain a ring with capacity for 12, 16 or 32 AF tracking samples: areas
- * and/or raw centre points. This call decodes available rings for drawing on the picture; a file may have no usable
- * ring, and sample spacing and total duration can vary. It is on demand and optional: crxfast_open() and the metadata
- * calls do not touch it,
- * and a build or an older library without the export is simply asked by name (the symbol is absent).
+ * and/or raw centre points, or (R7) the sample times alone. This call decodes available rings for drawing on the
+ * picture; a file may have no usable ring, and sample spacing and total duration can vary. It is on demand and
+ * optional: crxfast_open() and the metadata calls do not touch it, and a build or an older library without the export
+ * is simply asked by name (the symbol is absent).
  *
  *   crxfast_af_history_path(path, buf, cap, &length)
  *
@@ -33,7 +33,8 @@ extern "C" {
  *    1 CRXFAST_META_NA          Unavailable, not an error: the data is not in this file, or this body is not
  *                               supported. Specifically: the Model is not in the table of supported bodies; the file
  *                               has no CameraInfo block in either CTMD or CMT3 (tag 0x000d); or the ring holds no
- *                               usable record (empty ring, or only records of another layout).
+ *                               usable record (empty ring, or only records of another layout); or the stride of an
+ *                               R7 ring is ambiguous (see layout "r7").
  *    4 CRXFAST_AF_GEOMETRY_UNAVAILABLE
  *                               Usable ring records exist, but AFInfo2 is missing, empty, or has zero image dimensions,
  *                               or valid nonzero AFInfo2 and AFInfo3 dimensions disagree. crxfast_last_error() is
@@ -57,8 +58,10 @@ extern "C" {
  *    EOS R3, EOS R6m2, EOS R8, EOS R50                  16 records of 128 bytes: area, raw point, target
  *    EOS R10                                            32 records of 64 bytes: raw point only
  *    EOS R5, EOS R6                                     16 records of 128 bytes: area only
+ *    EOS R7                                             16 records of 128 bytes or 32 of 64: age only (UNVALIDATED)
  * EOS R5 Mark II and EOS R6 Mark II are accepted aliases for EOS R5m2 and EOS R6m2, respectively.
- * Any other body (RP, R, R7, R100, R6 V, R50 V, ...) is CRXFAST_META_NA, however much its block looks like one of these.
+ * Any other body (RP, R, R7 Mark II, R100, R6 V, R50 V, ...) is CRXFAST_META_NA, however much its block looks like
+ * one of these.
  * Precedence for every supported body: the timed-metadata track CameraInfo ("ctmd") wins over CMT3 (tag 0x000d,
  * "cmt3"). Only absence of CTMD CameraInfo allows CMT3 fallback. A malformed CTMD or CameraInfo is
  * CRXFAST_META_MALFORMED, not a reason to fall back.
@@ -66,7 +69,7 @@ extern "C" {
  *
  * JSON (one object, no white space, keys in this order):
  *   {"af_width":W,"af_height":H,"source":"ctmd"|"cmt3","layout":L,"crop":C,"records":[R,...]}
- *   L        "168", "128r3", "128r56" or "64"; the layout describes which fields the body can carry.
+ *   L        "168", "128r3", "128r56", "64" or "r7"; the layout describes which fields the body can carry.
  *   C        {"margins":[left,right,top,bottom]|null,"aspect_code":int|null,"cropped_width":int|null,
  *             "cropped_height":int|null,"cropped_left":int|null,"cropped_top":int|null}.
  *            Values are the raw unsigned CropInfo (0x0098, TIFF SHORT, first four uint16 values) and AspectInfo
@@ -105,7 +108,8 @@ extern "C" {
  *            and R50 records). It is given independently of area: a record can have T "None" with an area.
  *   target_code  the original target field (low nibble for 168-byte records, full byte for R3 family); null when
  *            the layout has no target field. Unknown and zero codes are preserved.
- * Area and raw are independent: each can be null while the other is set. A record with both null is never listed.
+ * Area and raw are independent: each can be null while the other is set. A record with both null is never listed,
+ * except in layout "r7", where every record has area, raw, target and target_code null and gives its age alone.
  * The 168-byte validity test checks bytes 0, 1, 0x57 and 0x78. The R3-family marker must be 0x05 on R3, 0x0d on
  * R6 II, R8 and R50; an out-of-range area makes the record ambiguous and it is skipped, including its raw point.
  * A zero width or height alone does not invalidate its raw point. R3-family zero-area raw points are retained here,
@@ -114,6 +118,17 @@ extern "C" {
  * A missing R3-family marker ends the ring;
  * invalid 168-byte records are skipped. R10 has only a first-record marker and a raw-coordinate plausibility bound,
  * so an otherwise plausible zero-filled record cannot reliably be distinguished from a real duplicate.
+ * Layout "r7" (EOS R7) is UNVALIDATED reverse engineering of the Magpie project on 44 sample files (no independent
+ * reference yet). Block: header bb cc at 0x00 and bb bb at 0x22, records from 0x24 up to 0x824, where aa bb follows;
+ * any of the three missing is CRXFAST_META_MALFORMED. Record: marker 0x07 at +0, a type byte at +1, two u16 frame
+ * counters at +2 and +4 (not read), the u32 microsecond stamp at +8 and a candidate sampling-rate byte at +0x11 (not
+ * read). No area, raw centre or target field has been identified. The stride is chosen per file: 64 bytes (32
+ * records; seen in some Manual Focus and One-Shot files) when every odd half slot 0x24 + 64 + 128 k (k = 0 to 15)
+ * starts with 0x07 and the type byte of the first record, 128 bytes (16 records) when none does; a mix is ambiguous
+ * and the call returns CRXFAST_META_NA. A first record without the marker is CRXFAST_META_NA. The ring ends at the
+ * first record whose marker or type byte differs from the first record's, or at an adjacent step over 1 s, as for the
+ * other 128- and 64-byte layouts. Partly filled R7 rings were not in the sample set; a partly filled 64-byte ring is
+ * refused as ambiguous.
  */
 #define CRXFAST_AF_HISTORY_MAX_RECORDS 32
 

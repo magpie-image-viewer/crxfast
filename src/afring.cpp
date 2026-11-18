@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: LGPL-2.1-only */
 /* crxfast afring.cpp - the ring of AF tracking records of the Canon CameraInfo block (crxfast/afring.h).
  *
- * The decoder works on the 4608-byte CameraInfo block alone and knows four ring layouts; which one applies is decided
+ * The decoder works on the 4608-byte CameraInfo block alone and knows five ring layouts; which one applies is decided
  * by the body (the Model of the CMT1 block), never by guessing from the bytes, and the block header must then agree
  * with it. The layouts were worked out by the ExifTool fork research of the Magpie project (offsets and validity
- * rules as facts); the code here is written from those facts alone.
+ * rules as facts); the code here is written from those facts alone. The R7 layout is unvalidated reverse engineering
+ * of the Magpie project (44 sample files, timing only; see af_ring_decode_r7).
  *
  * Distributed under the GNU Lesser General Public License version 2.1 only (see LICENSE and NOTICE.md).
  */
@@ -53,8 +54,58 @@ const BodyRow BODIES[] = {
     {"EOS R6m2", AF_LAYOUT_128_R3, 0x0d}, {"EOS R6 Mark II", AF_LAYOUT_128_R3, 0x0d},
     {"EOS R8", AF_LAYOUT_128_R3, 0x0d},   {"EOS R50", AF_LAYOUT_128_R3, 0x0d},
     {"EOS R5", AF_LAYOUT_128_R56, 0},     {"EOS R6", AF_LAYOUT_128_R56, 0},
-    {"EOS R10", AF_LAYOUT_64, 0},
+    {"EOS R10", AF_LAYOUT_64, 0},         {"EOS R7", AF_LAYOUT_R7, 0x07},
 };
+
+/* The R7 ring (layout "r7"; unvalidated reverse engineering on 44 sample files). Header bb cc at 0x00 and bb bb at
+ * 0x22; records from 0x24 to 0x824, where aa bb follows (2048 bytes). A record has the marker 0x07 at +0, a type byte
+ * at +1 (0 or 2 seen), two u16 frame counters at +2 and +4, the u32 microsecond stamp at +8 and a candidate
+ * sampling-rate byte at +0x11; newest first. No area, raw centre or target field has been identified, so every record
+ * carries its age alone. The stride is 128 bytes (16 records) in most files and 64 bytes (32 records) in some Manual
+ * Focus and One-Shot files. It is chosen per file, deterministically, from the odd half slots 0x24 + 64 + 128 k (k = 0
+ * to 15): 64 when every one of them starts with the marker and the type byte of the first record, 128 when none does; a
+ * mix is ambiguous and the ring is refused (CRXFAST_META_NA). The counters and the rate byte are not read. The walk
+ * ends at the first record whose marker or type differs from the first record's, or at an adjacent step over 1 s. */
+int af_ring_decode_r7(uint8_t marker, const uint8_t *ci, std::vector<AfRecord> &out, const char **why)
+{
+    const size_t start = 0x24, end = 0x824;
+    if (ci[0x22] != 0xbb || ci[0x23] != 0xbb || ci[end] != 0xaa || ci[end + 1] != 0xbb) {
+        *why = "CameraInfo header does not match the AF ring layout of the body";
+        return CRXFAST_META_MALFORMED;
+    }
+    if (ci[start] != marker) {
+        *why = "no AF ring record";
+        return CRXFAST_META_NA;
+    }
+    const uint8_t type = ci[start + 1];
+    int odd = 0;
+    for (size_t k = 0; k < 16; k++) {
+        const uint8_t *h = ci + start + 64 + 128 * k;
+        odd += h[0] == marker && h[1] == type;
+    }
+    if (odd != 0 && odd != 16) {
+        *why = "R7 AF ring stride is ambiguous (64 or 128 bytes)";
+        return CRXFAST_META_NA;
+    }
+    const size_t rsz = odd ? 64 : 128, count = (end - start) / rsz;
+    uint32_t t_prev = 0;
+    uint64_t age_us = 0;
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *r = ci + start + i * rsz;
+        if (r[0] != marker || r[1] != type) break;
+        uint32_t t = le32(r + 8);
+        uint32_t step = i ? (uint32_t)(t_prev - t) : 0;
+        if (step > TIME_STEP_MAX) break;
+        t_prev = t;
+        age_us += step;
+        AfRecord rec;
+        memset(&rec, 0, sizeof rec);
+        rec.target_code = -1;
+        rec.age_us = age_us;
+        out.push_back(rec);
+    }
+    return 0; /* the first record always qualifies */
+}
 
 } // namespace
 
@@ -80,6 +131,7 @@ int af_ring_decode(int layout, uint8_t marker, const uint8_t *ci, size_t n, std:
     case AF_LAYOUT_128_R3:
     case AF_LAYOUT_128_R56: start = 0x24, rsz = 128, count = 16, h1 = 0xcc; break;
     case AF_LAYOUT_64: start = 0x24, rsz = 64, count = 32, h1 = 0xcc; break;
+    case AF_LAYOUT_R7: h1 = 0xcc; break;
     default: *why = "no AF ring layout"; return CRXFAST_META_NA;
     }
     if (!ci || n != AF_CAMINFO_SIZE) {
@@ -90,6 +142,7 @@ int af_ring_decode(int layout, uint8_t marker, const uint8_t *ci, size_t n, std:
         *why = "CameraInfo header does not match the AF ring layout of the body";
         return CRXFAST_META_MALFORMED;
     }
+    if (layout == AF_LAYOUT_R7) return af_ring_decode_r7(marker, ci, out, why);
     if (layout == AF_LAYOUT_64 && ci[start] != 0x07) { /* the marker of the first record stands for the ring */
         *why = "no AF ring record";
         return CRXFAST_META_NA;
@@ -192,6 +245,7 @@ std::string af_history_json(int width, int height, const char *source, int layou
     const char *layout_name = layout == AF_LAYOUT_168       ? "168"
                               : layout == AF_LAYOUT_128_R3  ? "128r3"
                               : layout == AF_LAYOUT_128_R56 ? "128r56"
+                              : layout == AF_LAYOUT_R7      ? "r7"
                                                             : "64";
     std::string s = "{\"af_width\":" + std::to_string(width) + ",\"af_height\":" + std::to_string(height) +
                     ",\"source\":\"" + source + "\",\"layout\":\"" + layout_name + "\",\"crop\":{\"margins\":";

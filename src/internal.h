@@ -493,12 +493,19 @@ int camera_info_ex(crx_fd fd, std::vector<uint8_t> &ci, bool *be, const char **w
 /* ---- AF tracking ring (afring.cpp) */
 /* The ring layouts, by body. 168: R1, R5 Mark II, R6 Mark III, R8 Mark II (12 records of 168 bytes); 128 R3 style: R3,
  * R6 Mark II, R8, R50 (16 x 128, area and raw centre); 128 R5/R6: R5, R6 (16 x 128, area only); 64: R10 (32 x 64, raw
- * centre only). */
-enum { AF_LAYOUT_NONE = 0, AF_LAYOUT_168 = 1, AF_LAYOUT_128_R3 = 2, AF_LAYOUT_128_R56 = 3, AF_LAYOUT_64 = 4 };
+ * centre only); R7: R7 (16 x 128 or 32 x 64 by a per-file stride, timing only; unvalidated). */
+enum {
+    AF_LAYOUT_NONE = 0,
+    AF_LAYOUT_168 = 1,
+    AF_LAYOUT_128_R3 = 2,
+    AF_LAYOUT_128_R56 = 3,
+    AF_LAYOUT_64 = 4,
+    AF_LAYOUT_R7 = 5
+};
 const size_t AF_CAMINFO_SIZE = 4608; /* the CameraInfo block of every supported body */
 struct AfBody {
     int layout;
-    uint8_t marker; /* R3-family record marker verified for this body, otherwise 0 */
+    uint8_t marker; /* R3-family (or R7) record marker verified for this body, otherwise 0 */
 };
 /* The body behind a CMT1 Model text (whole-word suffix such as "EOS R5m2"); false for any body not in the table. */
 bool af_body_of_model(const std::string &model, AfBody *b);
