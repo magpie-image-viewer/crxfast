@@ -220,6 +220,77 @@ static void test_time()
     }
 }
 
+/* An R7 CameraInfo block: header bb cc, bb bb at 0x22, aa bb at 0x824; n records of `stride` bytes from 0x24 with
+ * marker 0x07, type byte `type`, counter +2 and the microsecond stamp +8 falling by `step` per record. */
+static Bytes r7ring(size_t stride, uint8_t type, size_t n = 0, uint32_t t0 = 5000000, uint32_t step = 16683)
+{
+    Bytes b(AF_CAMINFO_SIZE);
+    b[0] = 0xbb;
+    b[1] = 0xcc;
+    b[0x22] = b[0x23] = 0xbb;
+    b[0x824] = 0xaa;
+    b[0x825] = 0xbb;
+    if (!n) n = 2048 / stride;
+    for (size_t k = 0; k < n; ++k) {
+        size_t r = 0x24 + k * stride;
+        b[r] = 0x07;
+        b[r + 1] = type;
+        le16(b, r + 2, (uint16_t)(600 - k));
+        le32(b, r + 8, t0 - (uint32_t)k * step);
+        b[r + 0x11] = 60;
+    }
+    return b;
+}
+static void test_r7()
+{
+    for (size_t stride : {128, 64}) {
+        Bytes b = r7ring(stride, stride == 64 ? 2 : 0);
+        auto r = decode(AF_LAYOUT_R7, b, 0, 0x07);
+        assert(r.size() == 2048 / stride);
+        for (size_t k = 0; k < r.size(); ++k) {
+            assert(r[k].age_us == 16683 * k);
+            assert(!r[k].has_area && !r[k].has_raw && !r[k].target && r[k].target_code == -1);
+        }
+        std::string j = af_history_json(6000, 4000, "ctmd", AF_LAYOUT_R7, AfCrop{}, r);
+        assert(j.find("\"layout\":\"r7\"") != std::string::npos);
+        assert(j.find("{\"age_ms\":16.683,\"area\":null,\"raw\":null,\"target\":null,\"target_code\":null}") !=
+               std::string::npos);
+    }
+    /* a 128-byte ring whose half slots start with the marker but another type byte is still 128 */
+    Bytes b = r7ring(128, 2);
+    for (size_t k = 0; k < 16; ++k) b[0x24 + 64 + 128 * k] = 0x07, b[0x24 + 64 + 128 * k + 1] = 0xc6;
+    assert(decode(AF_LAYOUT_R7, b, 0, 0x07).size() == 16);
+    /* one half slot that looks like a record makes the stride ambiguous */
+    b = r7ring(128, 2);
+    b[0x24 + 64 + 128 * 5] = 0x07, b[0x24 + 64 + 128 * 5 + 1] = 2;
+    decode(AF_LAYOUT_R7, b, CRXFAST_META_NA, 0x07);
+    /* a partly filled 64-byte ring is refused as ambiguous */
+    decode(AF_LAYOUT_R7, r7ring(64, 2, 28), CRXFAST_META_NA, 0x07);
+    /* a partly filled 128-byte ring ends at the first slot without the marker */
+    assert(decode(AF_LAYOUT_R7, r7ring(128, 0, 9), 0, 0x07).size() == 9);
+    /* a type change or a step over 1 s ends the ring; a counter wrap does not */
+    b = r7ring(128, 0);
+    b[0x24 + 128 * 6 + 1] = 2;
+    assert(decode(AF_LAYOUT_R7, b, 0, 0x07).size() == 6);
+    b = r7ring(128, 0);
+    le32(b, 0x24 + 128 * 3 + 8, 5000000 - 2 * 16683 - 1000001);
+    assert(decode(AF_LAYOUT_R7, b, 0, 0x07).size() == 3);
+    auto r = decode(AF_LAYOUT_R7, r7ring(128, 0, 0, 20000), 0, 0x07);
+    assert(r.size() == 16 && r[15].age_us == 15 * 16683);
+    /* block checks: the first marker, the two header pairs and the trailer */
+    b = r7ring(128, 0);
+    b[0x24] = 0;
+    decode(AF_LAYOUT_R7, b, CRXFAST_META_NA, 0x07);
+    for (size_t at : {0x01, 0x22, 0x23, 0x824, 0x825}) {
+        b = r7ring(128, 0);
+        b[at] = 0;
+        decode(AF_LAYOUT_R7, b, CRXFAST_META_MALFORMED, 0x07);
+    }
+    b = r7ring(128, 0);
+    b.pop_back();
+    decode(AF_LAYOUT_R7, b, CRXFAST_META_MALFORMED, 0x07);
+}
+
 static Bytes tiff_header(size_t n, unsigned count)
 {
     Bytes t(n);
@@ -525,8 +596,18 @@ static void test_sources()
         write_fixture(container("Canon EOS R1", &ct, ct, GOOD_TRACK, AF2_ONLY, tags));
         api(CRXFAST_META_MALFORMED);
     }
-    for (const char *name : {"Canon EOS R7", "Canon EOS R5 Mark III", "Canon EOS R6 Mark IV", "Canon XEOS R5 Mark II",
-                             "Canon EOS R6 Mark II Extra"}) {
+    Bytes r7 = r7ring(128, 0), r7cm = r7ring(64, 2);
+    write_fixture(container("Canon EOS R7", &r7cm, r7, GOOD_TRACK));
+    j = api(0);
+    assert(j.find("\"source\":\"ctmd\",\"layout\":\"r7\"") != std::string::npos);
+    assert(j.find("{\"age_ms\":250.245,\"area\":null,\"raw\":null,\"target\":null,\"target_code\":null}]}") !=
+           std::string::npos);
+    write_fixture(container("Canon EOS R7", &r7cm, r7, NO_TRACK));
+    assert(api(0).find("\"source\":\"cmt3\",\"layout\":\"r7\"") != std::string::npos);
+    write_fixture(container("Canon EOS R7", &ct, ct, GOOD_TRACK));
+    api(CRXFAST_META_MALFORMED);
+    for (const char *name : {"Canon EOS R7 Mark II", "Canon EOS R5 Mark III", "Canon EOS R6 Mark IV",
+                             "Canon XEOS R5 Mark II", "Canon EOS R6 Mark II Extra"}) {
         write_fixture(container(name, &ct, ct, GOOD_TRACK));
         api(CRXFAST_META_NA);
     }
@@ -589,6 +670,7 @@ int main(int argc, char **argv)
     assert(!existing.good());
     test_layouts();
     test_time();
+    test_r7();
     test_sources();
     puts("AF ring synthetic tests PASS");
 }
