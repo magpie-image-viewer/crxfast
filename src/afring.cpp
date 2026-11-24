@@ -33,6 +33,11 @@ const char *const TARGET_NAME[6] = {nullptr, "None", "Head", "Body", "Face", "Ey
 /* A target code 1 to 5 as its name; 0 (n/a) and anything else is NULL. */
 const char *target_of(unsigned code) { return code >= 1 && code <= 5 ? TARGET_NAME[code] : nullptr; }
 
+/* A u16 AF focus distance step (mm) as AfRecord::focus: 0 stays 0 (no distance yet), a value from `inf_lo` to
+ * `inf_hi` (the infinity codes of the layout) is AF_FOCUS_INF. */
+int focus_of(uint32_t v, uint32_t inf_lo, uint32_t inf_hi)
+{ return v >= inf_lo && v <= inf_hi ? AF_FOCUS_INF : (int)v; }
+
 /* The model ends in `tail` as a whole word. */
 bool ends_word(const std::string &m, const char *tail)
 {
@@ -45,17 +50,18 @@ struct BodyRow {
     const char *tail;
     int layout;
     uint8_t marker;
+    bool ring112; /* the 112-byte ring was seen on this body's files (R5 Mark II only) */
 };
 /* Every body of which the ring layout was verified on sample files. A body that is not here is unsupported, however
  * much its block looks like one of the layouts. */
 const BodyRow BODIES[] = {
-    {"EOS R1", AF_LAYOUT_168, 0},         {"EOS R5m2", AF_LAYOUT_168, 0},
-    {"EOS R5 Mark II", AF_LAYOUT_168, 0}, {"EOS R6 Mark III", AF_LAYOUT_168, 0},
-    {"EOS R8 Mark II", AF_LAYOUT_168, 0}, {"EOS R3", AF_LAYOUT_128_R3, 0x05},
-    {"EOS R6m2", AF_LAYOUT_128_R3, 0x0d}, {"EOS R6 Mark II", AF_LAYOUT_128_R3, 0x0d},
-    {"EOS R8", AF_LAYOUT_128_R3, 0x0d},   {"EOS R50", AF_LAYOUT_128_R3, 0x0d},
-    {"EOS R5", AF_LAYOUT_128_R56, 0},     {"EOS R6", AF_LAYOUT_128_R56, 0},
-    {"EOS R10", AF_LAYOUT_64, 0},         {"EOS R7", AF_LAYOUT_R7, 0x07},
+    {"EOS R1", AF_LAYOUT_168, 0, false},         {"EOS R5m2", AF_LAYOUT_168, 0, true},
+    {"EOS R5 Mark II", AF_LAYOUT_168, 0, true},  {"EOS R6 Mark III", AF_LAYOUT_168, 0, false},
+    {"EOS R8 Mark II", AF_LAYOUT_168, 0, false}, {"EOS R3", AF_LAYOUT_128_R3, 0x05, false},
+    {"EOS R6m2", AF_LAYOUT_128_R3, 0x0d, false}, {"EOS R6 Mark II", AF_LAYOUT_128_R3, 0x0d, false},
+    {"EOS R8", AF_LAYOUT_128_R3, 0x0d, false},   {"EOS R50", AF_LAYOUT_128_R3, 0x0d, false},
+    {"EOS R5", AF_LAYOUT_128_R56, 0, false},     {"EOS R6", AF_LAYOUT_128_R56, 0, false},
+    {"EOS R10", AF_LAYOUT_64, 0, false},         {"EOS R7", AF_LAYOUT_R7, 0x07, false},
 };
 
 /* The R7 ring (layout "r7"; unvalidated reverse engineering on 44 sample files). Header bb cc at 0x00 and bb bb at
@@ -69,9 +75,9 @@ const BodyRow BODIES[] = {
  * Positions, as in the R3 family and the R10: a 128-byte record has the area at +0x4e (u16 cx, cy, w, h, AF image px;
  * w or h 0 = no box; a value >= 8192 makes the record ambiguous and it is skipped, raw point included) and the raw
  * point at +0x70/+0x72 (s16, relative to the AF image centre, meaning unverified); a 64-byte record has the raw point
- * at +0x30/+0x32 with the R10 rule (|x| or |y| over 4000 is junk and the record is skipped). No target field has
- * been identified. Not read: the counters, the rate byte, the focus distance at +0x3e of a 128-byte record (u16 mm,
- * 0x3ff6 infinity, 0 none; no place for it in the history), and the undecoded candidates (+0x10 = 9 on an extra
+ * at +0x30/+0x32 with the R10 rule (|x| or |y| over 4000 is junk and the record is skipped). The focus distance step
+ * of a 128-byte record is at +0x3e (u16 mm, 0x3ff6 infinity, 0 none). No target field has been identified. Not read:
+ * the counters, the rate byte, and the undecoded candidates (+0x10 = 9 on an extra
  * record at capture in AI Servo, which repeats the stamp of the next record and is listed like any other; +0x5c and
  * +0x12 as a detection flag). */
 int af_ring_decode_r7(uint8_t marker, const uint8_t *ci, std::vector<AfRecord> &out, const char **why)
@@ -118,6 +124,7 @@ int af_ring_decode_r7(uint8_t marker, const uint8_t *ci, std::vector<AfRecord> &
             rec.has_raw = true;
             rec.raw[0] = les16(r + 0x70);
             rec.raw[1] = les16(r + 0x72);
+            rec.focus = focus_of(le16(r + 0x3e), 0x3ff6, 0x3ff6);
         } else {
             int x = les16(r + 0x30), y = les16(r + 0x32);
             if (x > RAW_LIMIT_64 || x < -RAW_LIMIT_64 || y > RAW_LIMIT_64 || y < -RAW_LIMIT_64) continue;
@@ -138,7 +145,80 @@ int af_ring_decode_r7(uint8_t marker, const uint8_t *ci, std::vector<AfRecord> &
     return 0;
 }
 
+/* The 168-byte record test: marker 0x15, type 0 or 1, zero bytes at 0x57 and 0x78 (records of another layout fail). */
+bool valid_168(const uint8_t *r) { return r[0] == 0x15 && r[1] <= 1 && r[0x57] == 0 && r[0x78] == 0; }
+
+const size_t RING112_COUNT = 18; /* records of 112 bytes from 0x02 (to 0x7e2, the end of the 168-byte ring too) */
+
+/* The number of consecutive 112-byte records from 0x02: marker 0x15 and the type byte (0 or 1) of the first. */
+size_t count_112(const uint8_t *ci)
+{
+    if (ci[2] != 0x15 || ci[3] > 1) return 0;
+    size_t k = 0;
+    while (k < RING112_COUNT && ci[2 + 112 * k] == 0x15 && ci[3 + 112 * k] == ci[3]) k++;
+    return k;
+}
+
+/* The second R5 Mark II ring (layout "112"; unvalidated reverse engineering of the Magpie project on 3442 R5 Mark II
+ * files, among them every file with MeasuredEV < 0 and every Manual Focus file of the sample; the ExifTool fork notes
+ * it as the 112-byte records of firmware 1.0.0 and of frames where the AF area did not move). Same block header
+ * (bb bb) and start (0x02) as the 168-byte ring, 18 records of 112 bytes up to 0x7e2, newest first, at least two
+ * needed; a record has the marker 0x15 at +0, the type byte at +1 (0 seen), the u32 microsecond stamp at +8 and the
+ * sampling-rate bytes at +0x18 and +0x1a. The walk ends at the first record whose marker or type differs, and the
+ * stamps follow the 168-byte rule (modular steps, no 1 s cap, half a counter cycle ends the list). The tail of the
+ * record is the tail of the 168-byte record 0x32 bytes earlier: the tracked area at +0x62 (u16 cx, cy, w, h, AF image
+ * px; 168: +0x94); w or h 0, or a value >= 8192, is no area, and a record without an area is not listed (no other
+ * geometry is output). On the sample the area agreed with the AFInfo2 box within 71 AF image px in centre and size
+ * in all 250 files that have one, but those 250 files hold one box of one scene, so the agreement is one data point.
+ * Not output: a raw point (two candidates, +0x30/+0x32 and +0x34/+0x36, s16 relative to the AF image centre, cannot
+ * be told apart against AFInfo2, and the latter equals the AFInfo2 point, unlike the 168-byte raw point), the target
+ * (candidate +0x5d low nibble, 168: +0x8f; not verified), and a focus distance (no field matched the lens data). */
+int af_ring_decode_112(const uint8_t *ci, std::vector<AfRecord> &out, const char **why)
+{
+    const size_t count = count_112(ci);
+    if (count < 2) {
+        *why = "no AF ring record";
+        return CRXFAST_META_NA;
+    }
+    bool have = false;
+    uint32_t t_prev = 0;
+    uint64_t age_us = 0;
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *r = ci + 2 + 112 * i;
+        uint32_t t = le32(r + 8);
+        uint32_t step = have ? (uint32_t)(t_prev - t) : 0;
+        if (have && step >= 0x80000000u) break;
+        uint32_t a[4];
+        for (int k = 0; k < 4; k++) a[k] = le16(r + 0x62 + 2 * k);
+        if (!a[2] || !a[3] || a[0] >= AREA_LIMIT || a[1] >= AREA_LIMIT || a[2] >= AREA_LIMIT || a[3] >= AREA_LIMIT)
+            continue;
+        AfRecord rec;
+        memset(&rec, 0, sizeof rec);
+        rec.target_code = -1;
+        rec.has_area = true;
+        for (int k = 0; k < 4; k++) rec.area[k] = (uint16_t)a[k];
+        have = true;
+        t_prev = t;
+        age_us += step;
+        rec.age_us = age_us;
+        out.push_back(rec);
+    }
+    if (out.empty()) {
+        *why = "no AF ring record with a tracked area";
+        return CRXFAST_META_NA;
+    }
+    return 0;
+}
+
 } // namespace
+
+bool af_ring_is_112(const uint8_t *ci, size_t n)
+{
+    if (!ci || n < 2 + 12 * 168) return false;
+    for (size_t i = 0; i < 12; i++)
+        if (valid_168(ci + 2 + 168 * i)) return false;
+    return count_112(ci) >= 2;
+}
 
 bool af_body_of_model(const std::string &model, AfBody *b)
 {
@@ -146,15 +226,17 @@ bool af_body_of_model(const std::string &model, AfBody *b)
         if (ends_word(model, r.tail)) {
             b->layout = r.layout;
             b->marker = r.marker;
+            b->ring112 = r.ring112;
             return true;
         }
     return false;
 }
 
 int af_ring_decode(int layout, uint8_t marker, const uint8_t *ci, size_t n, std::vector<AfRecord> &out,
-                   const char **why)
+                   const char **why, int *decoded, bool ring112)
 {
     out.clear();
+    if (decoded) *decoded = layout;
     size_t start = 0, rsz = 0, count = 0;
     uint8_t h1 = 0;
     switch (layout) {
@@ -191,7 +273,7 @@ int af_ring_decode(int layout, uint8_t marker, const uint8_t *ci, size_t n, std:
         switch (layout) {
         case AF_LAYOUT_168:
             /* a record of another layout (older firmware, some frames without AF movement) is skipped */
-            if (r[0] != 0x15 || r[1] > 1 || r[0x57] != 0 || r[0x78] != 0) continue;
+            if (!valid_168(r)) continue;
             t = le32(r + 8);
             break;
         case AF_LAYOUT_128_R3:
@@ -221,6 +303,7 @@ int af_ring_decode(int layout, uint8_t marker, const uint8_t *ci, size_t n, std:
             rec.raw[1] = les16(r + 0x72);
             rec.target_code = r[0x8f] & 0x0f;
             rec.target = target_of(rec.target_code);
+            rec.focus = focus_of(le16(r + 0x58), 65500, 0xffff);
             break;
         }
         case AF_LAYOUT_128_R3: {
@@ -263,6 +346,12 @@ int af_ring_decode(int layout, uint8_t marker, const uint8_t *ci, size_t n, std:
         rec.age_us = age_us;
         out.push_back(rec);
     }
+    /* a 168-layout body that may write the 112-byte ring and whose block has no 168-byte record: that ring, if the
+     * block holds one */
+    if (out.empty() && layout == AF_LAYOUT_168 && ring112 && count_112(ci) >= 2) {
+        if (decoded) *decoded = AF_LAYOUT_112;
+        return af_ring_decode_112(ci, out, why);
+    }
     if (out.empty()) {
         *why = "no valid AF ring record";
         return CRXFAST_META_NA;
@@ -277,6 +366,7 @@ std::string af_history_json(int width, int height, const char *source, int layou
                               : layout == AF_LAYOUT_128_R3  ? "128r3"
                               : layout == AF_LAYOUT_128_R56 ? "128r56"
                               : layout == AF_LAYOUT_R7      ? "r7"
+                              : layout == AF_LAYOUT_112     ? "112"
                                                             : "64";
     std::string s = "{\"af_width\":" + std::to_string(width) + ",\"af_height\":" + std::to_string(height) +
                     ",\"source\":\"" + source + "\",\"layout\":\"" + layout_name + "\",\"crop\":{\"margins\":";
@@ -312,6 +402,8 @@ std::string af_history_json(int width, int height, const char *source, int layou
         s += r.target ? std::string("\"") + r.target + "\"" : "null";
         s += ",\"target_code\":";
         s += r.target_code >= 0 ? std::to_string(r.target_code) : "null";
+        s += ",\"focus_mm\":";
+        s += r.focus > 0 ? std::to_string(r.focus) : r.focus == AF_FOCUS_INF ? "\"inf\"" : "null";
         s += "}";
     }
     return s + "]}";

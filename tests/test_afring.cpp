@@ -62,7 +62,10 @@ static Bytes ring(int layout, int x = -123)
         le16(b, raw, (uint16_t)x);
         le16(b, raw + 2, 234);
     }
-    if (layout == AF_LAYOUT_168) b[r + 0x8f] = 0xa5;
+    if (layout == AF_LAYOUT_168) {
+        b[r + 0x8f] = 0xa5;
+        le16(b, r + 0x58, 1380);
+    }
     if (layout == AF_LAYOUT_128_R3) b[r + 0x42] = 16;
     return b;
 }
@@ -70,7 +73,7 @@ static std::vector<AfRecord> decode(int layout, const Bytes &b, int expected = 0
 {
     const char *why = "";
     std::vector<AfRecord> r;
-    int rc = af_ring_decode(layout, marker, b.data(), b.size(), r, &why);
+    int rc = af_ring_decode(layout, marker, b.data(), b.size(), r, &why, nullptr, true);
     if (rc != expected) fprintf(stderr, "layout %d: status %d expected %d (%s)\n", layout, rc, expected, why);
     assert(rc == expected);
     return r;
@@ -86,6 +89,7 @@ static void test_layouts()
         if (r[0].has_area) assert(r[0].area[0] == 3000 && r[0].area[1] == 2000);
         if (r[0].has_raw) assert(r[0].raw[0] == -123 && r[0].raw[1] == 234);
         if (layout == AF_LAYOUT_168) assert(r[0].target_code == 5 && std::string(r[0].target) == "Eye");
+        assert(r[0].focus == (layout == AF_LAYOUT_168 ? 1380 : 0));
         if (layout == AF_LAYOUT_128_R3) assert(r[0].target_code == 16 && !r[0].target);
         if (layout >= AF_LAYOUT_128_R56) assert(r[0].target_code == -1 && !r[0].target);
         std::string j = af_history_json(6000, 4000, "ctmd", layout, AfCrop{}, r);
@@ -95,6 +99,7 @@ static void test_layouts()
         assert(j.find("\"crop\":{\"margins\":null,\"aspect_code\":null,\"cropped_width\":null,"
                       "\"cropped_height\":null,\"cropped_left\":null,\"cropped_top\":null}") != std::string::npos);
         assert(j.find("\"target_code\":") != std::string::npos);
+        assert(j.find(layout == AF_LAYOUT_168 ? "\"focus_mm\":1380}" : "\"focus_mm\":null}") != std::string::npos);
     }
     Bytes b = ring(AF_LAYOUT_168);
     le16(b, 2 + 0x94 + 4, 0);
@@ -108,6 +113,17 @@ static void test_layouts()
     b[2 + 0x8f] = 0;
     r = decode(AF_LAYOUT_168, b);
     assert(!r[0].target && r[0].target_code == 0);
+    for (uint32_t v : {65526u, 65500u, 65535u}) {
+        le16(b, 2 + 0x58, (uint16_t)v);
+        r = decode(AF_LAYOUT_168, b);
+        assert(r[0].focus == AF_FOCUS_INF);
+        assert(af_history_json(6000, 4000, "ctmd", AF_LAYOUT_168, AfCrop{}, r).find("\"focus_mm\":\"inf\"}") !=
+               std::string::npos);
+    }
+    le16(b, 2 + 0x58, 65499);
+    assert(decode(AF_LAYOUT_168, b)[0].focus == 65499);
+    le16(b, 2 + 0x58, 0);
+    assert(decode(AF_LAYOUT_168, b)[0].focus == 0);
     b[2 + 0x57] = 1;
     decode(AF_LAYOUT_168, b, CRXFAST_META_NA);
     b[2 + 0x57] = 0;
@@ -220,6 +236,89 @@ static void test_time()
     }
 }
 
+/* A 112-byte R5 Mark II ring: header bb bb, n records of 112 bytes from 0x02 with marker 0x15, type 0, the stamp
+ * falling by 33367 us per record, rate 30 at +0x18 and +0x1a, 0x20 at +0x57; record k has the area (4977 + k, 3016, 1678, 1679) at
+ * +0x62 when `area` is set; the 32-byte head of a 19th record at 0x7e2 and aa bb at 0x802 as on the files. */
+static Bytes ring112(size_t n = 18, bool area = true)
+{
+    Bytes b(AF_CAMINFO_SIZE);
+    b[0] = b[1] = 0xbb;
+    for (size_t k = 0; k < n || (n == 18 && k == 18); ++k) {
+        size_t r = 2 + 112 * k;
+        b[r] = 0x15;
+        le32(b, r + 8, 9000000 - (uint32_t)k * 33367);
+        if (k == 18) break;
+        b[r + 0x18] = b[r + 0x1a] = 30;
+        b[r + 0x57] = 0x20; /* 0x20 or 0x23 on every record of the sample files: never a 168-byte record */
+        b[r + 0x6c] = 0x60;
+        b[r + 0x6d] = 0xc1;
+        if (area) {
+            le16(b, r + 0x62, (uint16_t)(4977 + k));
+            le16(b, r + 0x64, 3016);
+            le16(b, r + 0x66, 1678);
+            le16(b, r + 0x68, 1679);
+        }
+    }
+    b[0x802] = 0xaa;
+    b[0x803] = 0xbb;
+    return b;
+}
+static void test_112()
+{
+    const char *why = "";
+    std::vector<AfRecord> r;
+    int used = 0;
+    Bytes b = ring112();
+    assert(af_ring_is_112(b.data(), b.size()));
+    assert(af_ring_decode(AF_LAYOUT_168, 0, b.data(), b.size(), r, &why, &used, true) == 0 && used == AF_LAYOUT_112);
+    assert(r.size() == 18 && r[17].age_us == 17 * 33367ull);
+    for (size_t k = 0; k < r.size(); ++k)
+        assert(r[k].has_area && !r[k].has_raw && r[k].area[0] == 4977 + k && r[k].area[3] == 1679 && !r[k].target &&
+               r[k].target_code == -1 && r[k].focus == 0);
+    std::string j = af_history_json(8192, 5464, "ctmd", used, AfCrop{}, r);
+    assert(j.find("\"layout\":\"112\"") != std::string::npos);
+    assert(j.find("{\"age_ms\":33.367,\"area\":{\"cx\":4978,\"cy\":3016,\"w\":1678,\"h\":1679},\"raw\":null,"
+                  "\"target\":null,\"target_code\":null,\"focus_mm\":null}") != std::string::npos);
+    /* a 168-layout body that never writes it (R1, R6 Mark III, R8 Mark II) does not read it */
+    assert(af_ring_decode(AF_LAYOUT_168, 0, b.data(), b.size(), r, &why, &used) == CRXFAST_META_NA &&
+           used == AF_LAYOUT_168 && r.empty());
+    /* only the bodies of the 168-byte layout read it */
+    decode(AF_LAYOUT_128_R3, b, CRXFAST_META_MALFORMED);
+    /* records without an area are not listed; the next one takes its age from the last listed one */
+    le16(b, 2 + 112 + 0x66, 0);
+    le16(b, 2 + 224 + 0x62, 8192);
+    r = decode(AF_LAYOUT_168, b);
+    assert(r.size() == 16 && r[1].age_us == 3 * 33367ull && r[1].area[0] == 4980);
+    /* no area anywhere: no usable record */
+    b = ring112(18, false);
+    assert(af_ring_is_112(b.data(), b.size()));
+    assert(af_ring_decode(AF_LAYOUT_168, 0, b.data(), b.size(), r, &why, &used, true) == CRXFAST_META_NA &&
+           used == AF_LAYOUT_112 && r.empty());
+    /* a partly filled ring ends at the first slot without the marker; one record is too few */
+    assert(decode(AF_LAYOUT_168, ring112(10)).size() == 10);
+    b = ring112(1);
+    assert(!af_ring_is_112(b.data(), b.size()));
+    decode(AF_LAYOUT_168, b, CRXFAST_META_NA);
+    /* the type byte of every record must be the first one's; a type above 1 is no ring */
+    b = ring112();
+    b[3 + 112 * 5] = 1;
+    assert(decode(AF_LAYOUT_168, b).size() == 5);
+    b = ring112();
+    for (size_t k = 0; k < 18; ++k) b[3 + 112 * k] = 2;
+    decode(AF_LAYOUT_168, b, CRXFAST_META_NA);
+    /* any record that passes the 168-byte test decides for the 168-byte layout */
+    b = ring112();
+    b[2 + 168 * 3] = 0x15;
+    b[3 + 168 * 3] = 0;
+    b[2 + 168 * 3 + 0x57] = b[2 + 168 * 3 + 0x78] = 0;
+    assert(!af_ring_is_112(b.data(), b.size()));
+    assert(af_ring_decode(AF_LAYOUT_168, 0, b.data(), b.size(), r, &why, &used, true) == 0 && used == AF_LAYOUT_168);
+    assert(r.size() == 1 && r[0].has_raw);
+    /* a 168-byte ring is never read as 112 */
+    b = ring(AF_LAYOUT_168);
+    assert(!af_ring_is_112(b.data(), b.size()));
+    assert(af_ring_decode(AF_LAYOUT_168, 0, b.data(), b.size(), r, &why, &used, true) == 0 && used == AF_LAYOUT_168);
+}
 /* An R7 CameraInfo block: header bb cc, bb bb at 0x22, aa bb at 0x824; n records of `stride` bytes from 0x24 with
  * marker 0x07, type byte `type`, counter +2 and the microsecond stamp +8 falling by `step` per record. Record k of a
  * 128-byte ring has the area (3000 + k, 2000, 400, 200) at +0x4e, the raw point (-100 + k, 50) at +0x70 and the
@@ -268,10 +367,24 @@ static void test_r7()
         }
         std::string j = af_history_json(6000, 4000, "ctmd", AF_LAYOUT_R7, AfCrop{}, r);
         assert(j.find("\"layout\":\"r7\"") != std::string::npos);
-        assert(j.find(stride == 128 ? "{\"age_ms\":16.683,\"area\":{\"cx\":3001,\"cy\":2000,\"w\":400,\"h\":200},"
-                                      "\"raw\":{\"x\":-99,\"y\":50},\"target\":null,\"target_code\":null}"
-                                    : "{\"age_ms\":16.683,\"area\":null,\"raw\":{\"x\":-99,\"y\":50},\"target\":null,"
-                                      "\"target_code\":null}") != std::string::npos);
+        assert(j.find(stride == 128
+                          ? "{\"age_ms\":16.683,\"area\":{\"cx\":3001,\"cy\":2000,\"w\":400,\"h\":200},"
+                            "\"raw\":{\"x\":-99,\"y\":50},\"target\":null,\"target_code\":null,\"focus_mm\":2500}"
+                          : "{\"age_ms\":16.683,\"area\":null,\"raw\":{\"x\":-99,\"y\":50},\"target\":null,"
+                            "\"target_code\":null,\"focus_mm\":null}") != std::string::npos);
+        for (size_t k = 0; k < r.size(); ++k) assert(r[k].focus == (stride == 128 ? 2500 : 0));
+    }
+    {
+        /* the R7 focus distance: 0 is none, 0x3ff6 is infinity, every other value is mm */
+        Bytes f = r7ring(128, 0);
+        le16(f, 0x24 + 0x3e, 0x3ff6);
+        le16(f, 0x24 + 128 + 0x3e, 0);
+        le16(f, 0x24 + 256 + 0x3e, 0x3ff7);
+        auto q = decode(AF_LAYOUT_R7, f, 0, 0x07);
+        assert(q[0].focus == AF_FOCUS_INF && q[1].focus == 0 && q[2].focus == 0x3ff7);
+        std::string j = af_history_json(6000, 4000, "ctmd", AF_LAYOUT_R7, AfCrop{}, q);
+        assert(j.find("\"focus_mm\":\"inf\"}") != std::string::npos &&
+               j.find("\"focus_mm\":null}") != std::string::npos);
     }
     /* 128-byte records: w or h 0 is no box but keeps the raw point; a value >= 8192 skips the record, raw included,
      * and the next listed record takes the age from the last listed one */
@@ -641,7 +754,7 @@ static void test_sources()
     j = api(0);
     assert(j.find("\"source\":\"ctmd\",\"layout\":\"r7\"") != std::string::npos);
     assert(j.find("{\"age_ms\":250.245,\"area\":{\"cx\":3015,\"cy\":2000,\"w\":400,\"h\":200},\"raw\":{\"x\":-85,"
-                  "\"y\":50},\"target\":null,\"target_code\":null}]}") != std::string::npos);
+                  "\"y\":50},\"target\":null,\"target_code\":null,\"focus_mm\":2500}]}") != std::string::npos);
     write_fixture(container("Canon EOS R7", &r7cm, r7, NO_TRACK));
     assert(api(0).find("\"source\":\"cmt3\",\"layout\":\"r7\"") != std::string::npos);
     write_fixture(container("Canon EOS R7", &ct, ct, GOOD_TRACK));
@@ -711,6 +824,7 @@ int main(int argc, char **argv)
     test_layouts();
     test_time();
     test_r7();
+    test_112();
     test_sources();
     puts("AF ring synthetic tests PASS");
 }

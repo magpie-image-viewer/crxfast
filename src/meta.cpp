@@ -539,8 +539,8 @@ void ctmd_keys(Out &out, const crxfast_r5m2_meta &m)
     out.set("PowerOnDirectoryNumber", jint(m.power_on_directory_number));
     out.set("BurstShotNumber", jint(m.burst_shot_number));
     out.set("ImageStabilizationMode", look_small(T_ISMODE, m.image_stabilization_mode));
+    if (m.valid & CRXFAST_R5M2_AF_SAMPLING_RATE) out.set("AFSamplingRate", jint(m.af_sampling_rate));
     if (m.valid & CRXFAST_R5M2_AF_TRACKING) {
-        out.set("AFSamplingRate", jint(m.af_sampling_rate));
         out.set("AFDetectedSubject", look_small(T_SUBJECT, m.af_detected_subject));
         out.set("AFTrackingTarget", look_small(T_TARGET, m.af_tracking_target));
         std::string parts;
@@ -951,7 +951,8 @@ ic_status af_history(crx_fd fd, char *buf, int32_t cap, int32_t *length)
         source = "cmt3";
     }
     std::vector<AfRecord> recs;
-    rc = af_ring_decode(body.layout, body.marker, ci.data(), ci.size(), recs, &why);
+    int layout = body.layout;
+    rc = af_ring_decode(body.layout, body.marker, ci.data(), ci.size(), recs, &why, &layout, body.ring112);
     if (rc) return af_fail(rc, why, length);
     /* the AF image size of AFInfo2: the frame of the coordinates, never assumed */
     const Entry *af = mn.find(0x0026);
@@ -985,7 +986,7 @@ ic_status af_history(crx_fd fd, char *buf, int32_t cap, int32_t *length)
             crop.aspect[i] = ld32(e->v + 4 * i, mn.be);
         }
     }
-    std::string text = af_history_json(width, height, source, body.layout, crop, recs);
+    std::string text = af_history_json(width, height, source, layout, crop, recs);
     if (length) *length = (int32_t)text.size();
     if ((size_t)cap < text.size() + 1) {
         ic::set_error("buffer too small for the AF history text");

@@ -267,8 +267,8 @@ static int read_camera_info(crx_fd fd, std::vector<uint8_t> &ci, bool *be)
     return rc == CRXFAST_META_MALFORMED ? CRXFAST_META_NA : rc;
 }
 
-/* Decodes a CameraInfo block (at least CAMINFO_MIN bytes, which covers every offset below) of byte order be. */
-static void parse_meta(const uint8_t *ci, bool be, crxfast_r5m2_meta *m)
+/* Decodes a CameraInfo block ci[0, n) (at least CAMINFO_MIN bytes, which covers every offset below) of byte order be. */
+static void parse_meta(const uint8_t *ci, size_t n, bool be, crxfast_r5m2_meta *m)
 {
     memset(m, 0, sizeof(*m));
     uint32_t v;
@@ -305,7 +305,12 @@ static void parse_meta(const uint8_t *ci, bool be, crxfast_r5m2_meta *m)
         m->af_detected_parts = (uint8_t)((rd16(r + 0x92, be) & 0x7C) >> 2);
         for (int i = 0; i < 4; i++) m->af_tracking_area[i] = (uint16_t)rd16(r + 0x94 + 2 * i, be);
         m->af_eye_used = r[0x9D] & 0x03;
-        m->valid |= CRXFAST_R5M2_AF_TRACKING;
+        m->valid |= CRXFAST_R5M2_AF_TRACKING | CRXFAST_R5M2_AF_SAMPLING_RATE;
+    } else if (af_ring_is_112(ci, n)) {
+        /* the 112-byte ring (afring.cpp): its records carry the rate at the same offset; no other af_* field is
+         * read from it */
+        m->af_sampling_rate = r[0x1A];
+        m->valid |= CRXFAST_R5M2_AF_SAMPLING_RATE;
     }
 }
 
@@ -336,7 +341,7 @@ int meta_of_fd(crx_fd fd, crxfast_r5m2_meta *meta)
     bool be = false;
     int rc = read_camera_info(fd, ci, &be);
     if (rc) return rc;
-    parse_meta(ci.data(), be, meta);
+    parse_meta(ci.data(), ci.size(), be, meta);
     return 0;
 }
 
