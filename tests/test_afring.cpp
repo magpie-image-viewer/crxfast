@@ -221,7 +221,9 @@ static void test_time()
 }
 
 /* An R7 CameraInfo block: header bb cc, bb bb at 0x22, aa bb at 0x824; n records of `stride` bytes from 0x24 with
- * marker 0x07, type byte `type`, counter +2 and the microsecond stamp +8 falling by `step` per record. */
+ * marker 0x07, type byte `type`, counter +2 and the microsecond stamp +8 falling by `step` per record. Record k of a
+ * 128-byte ring has the area (3000 + k, 2000, 400, 200) at +0x4e, the raw point (-100 + k, 50) at +0x70 and the
+ * focus distance 2500 mm at +0x3e; record k of a 64-byte ring has the raw point (-100 + k, 50) at +0x30. */
 static Bytes r7ring(size_t stride, uint8_t type, size_t n = 0, uint32_t t0 = 5000000, uint32_t step = 16683)
 {
     Bytes b(AF_CAMINFO_SIZE);
@@ -238,6 +240,16 @@ static Bytes r7ring(size_t stride, uint8_t type, size_t n = 0, uint32_t t0 = 500
         le16(b, r + 2, (uint16_t)(600 - k));
         le32(b, r + 8, t0 - (uint32_t)k * step);
         b[r + 0x11] = 60;
+        size_t raw = r + (stride == 128 ? 0x70 : 0x30);
+        le16(b, raw, (uint16_t)(-100 + (int)k));
+        le16(b, raw + 2, 50);
+        if (stride == 128) {
+            le16(b, r + 0x3e, 2500);
+            le16(b, r + 0x4e, (uint16_t)(3000 + k));
+            le16(b, r + 0x50, 2000);
+            le16(b, r + 0x52, 400);
+            le16(b, r + 0x54, 200);
+        }
     }
     return b;
 }
@@ -249,15 +261,43 @@ static void test_r7()
         assert(r.size() == 2048 / stride);
         for (size_t k = 0; k < r.size(); ++k) {
             assert(r[k].age_us == 16683 * k);
-            assert(!r[k].has_area && !r[k].has_raw && !r[k].target && r[k].target_code == -1);
+            assert(r[k].has_raw && r[k].raw[0] == -100 + (int)k && r[k].raw[1] == 50);
+            assert(r[k].has_area == (stride == 128) && !r[k].target && r[k].target_code == -1);
+            if (stride == 128)
+                assert(r[k].area[0] == 3000 + k && r[k].area[1] == 2000 && r[k].area[2] == 400 && r[k].area[3] == 200);
         }
         std::string j = af_history_json(6000, 4000, "ctmd", AF_LAYOUT_R7, AfCrop{}, r);
         assert(j.find("\"layout\":\"r7\"") != std::string::npos);
-        assert(j.find("{\"age_ms\":16.683,\"area\":null,\"raw\":null,\"target\":null,\"target_code\":null}") !=
-               std::string::npos);
+        assert(j.find(stride == 128 ? "{\"age_ms\":16.683,\"area\":{\"cx\":3001,\"cy\":2000,\"w\":400,\"h\":200},"
+                                      "\"raw\":{\"x\":-99,\"y\":50},\"target\":null,\"target_code\":null}"
+                                    : "{\"age_ms\":16.683,\"area\":null,\"raw\":{\"x\":-99,\"y\":50},\"target\":null,"
+                                      "\"target_code\":null}") != std::string::npos);
     }
+    /* 128-byte records: w or h 0 is no box but keeps the raw point; a value >= 8192 skips the record, raw included,
+     * and the next listed record takes the age from the last listed one */
+    Bytes b = r7ring(128, 0);
+    le16(b, 0x24 + 128 * 2 + 0x52, 0);
+    le16(b, 0x24 + 128 * 4 + 0x50, 8192);
+    auto r = decode(AF_LAYOUT_R7, b, 0, 0x07);
+    assert(r.size() == 15 && !r[2].has_area && r[2].has_raw && r[2].raw[0] == -98);
+    assert(r[3].age_us == 3 * 16683 && r[4].age_us == 5 * 16683 && r[4].area[0] == 3005);
+    /* every 128-byte record ambiguous: no usable record */
+    b = r7ring(128, 0, 3);
+    for (size_t k = 0; k < 3; ++k) le16(b, 0x24 + 128 * k + 0x4e, 9000);
+    decode(AF_LAYOUT_R7, b, CRXFAST_META_NA, 0x07);
+    /* 64-byte records: |x| or |y| over 4000 is junk and skipped; 4000 itself is kept */
+    b = r7ring(64, 2);
+    le16(b, 0x24 + 64 * 0 + 0x30, (uint16_t)-4001);
+    le16(b, 0x24 + 64 * 3 + 0x32, 4001);
+    le16(b, 0x24 + 64 * 5 + 0x30, 4000);
+    r = decode(AF_LAYOUT_R7, b, 0, 0x07);
+    assert(r.size() == 30 && r[0].age_us == 0 && r[0].raw[0] == -99 && r[2].age_us == 3 * 16683);
+    assert(r[3].raw[0] == 4000 && !r[3].has_area);
+    b = r7ring(64, 2);
+    for (size_t k = 0; k < 32; ++k) le16(b, 0x24 + 64 * k + 0x30, 5000);
+    decode(AF_LAYOUT_R7, b, CRXFAST_META_NA, 0x07);
     /* a 128-byte ring whose half slots start with the marker but another type byte is still 128 */
-    Bytes b = r7ring(128, 2);
+    b = r7ring(128, 2);
     for (size_t k = 0; k < 16; ++k) b[0x24 + 64 + 128 * k] = 0x07, b[0x24 + 64 + 128 * k + 1] = 0xc6;
     assert(decode(AF_LAYOUT_R7, b, 0, 0x07).size() == 16);
     /* one half slot that looks like a record makes the stride ambiguous */
@@ -275,7 +315,7 @@ static void test_r7()
     b = r7ring(128, 0);
     le32(b, 0x24 + 128 * 3 + 8, 5000000 - 2 * 16683 - 1000001);
     assert(decode(AF_LAYOUT_R7, b, 0, 0x07).size() == 3);
-    auto r = decode(AF_LAYOUT_R7, r7ring(128, 0, 0, 20000), 0, 0x07);
+    r = decode(AF_LAYOUT_R7, r7ring(128, 0, 0, 20000), 0, 0x07);
     assert(r.size() == 16 && r[15].age_us == 15 * 16683);
     /* block checks: the first marker, the two header pairs and the trailer */
     b = r7ring(128, 0);
@@ -600,8 +640,8 @@ static void test_sources()
     write_fixture(container("Canon EOS R7", &r7cm, r7, GOOD_TRACK));
     j = api(0);
     assert(j.find("\"source\":\"ctmd\",\"layout\":\"r7\"") != std::string::npos);
-    assert(j.find("{\"age_ms\":250.245,\"area\":null,\"raw\":null,\"target\":null,\"target_code\":null}]}") !=
-           std::string::npos);
+    assert(j.find("{\"age_ms\":250.245,\"area\":{\"cx\":3015,\"cy\":2000,\"w\":400,\"h\":200},\"raw\":{\"x\":-85,"
+                  "\"y\":50},\"target\":null,\"target_code\":null}]}") != std::string::npos);
     write_fixture(container("Canon EOS R7", &r7cm, r7, NO_TRACK));
     assert(api(0).find("\"source\":\"cmt3\",\"layout\":\"r7\"") != std::string::npos);
     write_fixture(container("Canon EOS R7", &ct, ct, GOOD_TRACK));
