@@ -114,6 +114,7 @@ META_BITS = {
     'burst_shot_number': 0x040,
     'image_stabilization_mode': 0x080,
     'af_tracking': 0x100,
+    'af_sampling_rate': 0x200,
 }
 
 

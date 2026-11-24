@@ -54,8 +54,11 @@ extern "C" {
  *
  * Bodies and sources. The layout depends on the body: it is chosen from the Model of the CMT1 block, never guessed
  * from the bytes, and the block header must then match it (only the R7 record size is read from the bytes, see
- * layout "r7"). Supported (Model ends in the whole word):
- *    EOS R1, EOS R5m2, EOS R6 Mark III, EOS R8 Mark II  12 records of 168 bytes: area, raw point, target
+ * layout "r7", and a 168-byte body's block may hold the 112-byte ring instead, see layout "112"). Supported (Model
+ * ends in the whole word):
+ *    EOS R1, EOS R5m2, EOS R6 Mark III, EOS R8 Mark II  12 records of 168 bytes: area, raw point, target, focus;
+ *                                                       or, on EOS R5m2 only, 18 of 112 bytes: area only
+ *                                                       (UNVALIDATED)
  *    EOS R3, EOS R6m2, EOS R8, EOS R50                  16 records of 128 bytes: area, raw point, target
  *    EOS R10                                            32 records of 64 bytes: raw point only
  *    EOS R5, EOS R6                                     16 records of 128 bytes: area only
@@ -71,7 +74,7 @@ extern "C" {
  *
  * JSON (one object, no white space, keys in this order):
  *   {"af_width":W,"af_height":H,"source":"ctmd"|"cmt3","layout":L,"crop":C,"records":[R,...]}
- *   L        "168", "128r3", "128r56", "64" or "r7"; the layout describes which fields the body can carry.
+ *   L        "168", "112", "128r3", "128r56", "64" or "r7"; the layout describes which fields the records can carry.
  *   C        {"margins":[left,right,top,bottom]|null,"aspect_code":int|null,"cropped_width":int|null,
  *             "cropped_height":int|null,"cropped_left":int|null,"cropped_top":int|null}.
  *            Values are the raw unsigned CropInfo (0x0098, TIFF SHORT, first four uint16 values) and AspectInfo
@@ -100,16 +103,16 @@ extern "C" {
  *            each accepted adjacent step is shorter than half a counter cycle; complete unseen wraps cannot be detected.
  *   AREA     {"cx":int,"cy":int,"w":int,"h":int}: the tracked box, centre and size in AF image pixels. null when the
  *            record has no box: w or h is 0, or a value is >= 8192 (not an area), or the layout has none (R10, the
- *            64-byte R7 records).
+ *            64-byte R7 records). Layout "112" lists only records with an area.
  *            For layout "64", null means the area field is unsupported; it does not indicate subject absence.
  *            No box is ever made up for zeros. A box may extend beyond the image.
  *   RAW      {"x":int,"y":int}: the raw centre (meaning unverified), SIGNED and relative to the AF image centre:
  *            the point on the AF image is (W/2 + x, H/2 + y). No IBIS correction is applied. null when the layout has
- *            none (R5, R6). Raw values can be present even when area is null.
+ *            none (R5, R6, layout "112"). Raw values can be present even when area is null.
  *            For the 64-byte layout (R10) and the 64-byte R7 records a record with |x| or |y| above 4000 is junk
  *            and is dropped.
  *   T        "None", "Head", "Body", "Face" or "Eye", the tracking target code (1 to 5) of the record; null when the
- *            layout has none (R10, R5, R6, R7) or the code is 0 (n/a) or not understood (e.g. 16 on some R6 Mark II
+ *            layout has none (R10, R5, R6, R7, layout "112") or the code is 0 (n/a) or not understood (e.g. 16 on some R6 Mark II
  *            and R50 records). It is given independently of area: a record can have T "None" with an area.
  *   target_code  the original target field (low nibble for 168-byte records, full byte for R3 family); null when
  *            the layout has no target field. Unknown and zero codes are preserved.
@@ -120,7 +123,24 @@ extern "C" {
  *            sampled R5 Mark II files, a neighbouring step in most of the others (the lens data is read at another
  *            moment). Layout "r7": u16 at +0x3e of a 128-byte record, "inf" for 0x3ff6 (unvalidated; the same as
  *            FocusDistanceLower in 27 of 28 R7 samples); null for 64-byte R7 records. Always null for the layouts
- *            "128r3", "128r56" and "64". The key was added after the first ABI-2 builds: an older build omits it.
+ *            "112", "128r3", "128r56" and "64". The key was added after the first ABI-2 builds: an older build omits it.
+ * Layout "112" (read on the EOS R5m2 only; the other 168-byte bodies answer CRXFAST_META_NA for such a block) is
+ * UNVALIDATED reverse engineering of the Magpie project on 3442 R5 Mark II files (12 % of an archive of 27,609; among
+ * them every file with MeasuredEV < 0 and every Manual Focus file of the archive; the ExifTool fork notes it as the
+ * 112-byte records of firmware 1.0.0 and of frames where the AF area did not move). It is decoded only when no record
+ * of the block passes the 168-byte test (so the output for a block that holds any 168-byte record is the one of layout
+ * "168") and at least the first two 112-byte slots hold records. Block: header bb bb, records of 112 bytes from 0x02,
+ * 18 slots up to 0x7e2; a record has the marker 0x15 at +0, a type byte (0 or 1) at +1, the u32 microsecond stamp at +8
+ * and the sampling rate at +0x1a. The walk ends at the first slot whose marker or type byte differs from the first
+ * record's; the stamps follow the 168-byte rule. The area is at +0x62 (u16 cx, cy, w, h; the tail of the record is the
+ * tail of the 168-byte record 0x32 bytes earlier); a record without an area (w or h 0, or a value >= 8192) is not
+ * listed, and a ring without one is CRXFAST_META_NA (most of these files: no tracked area). On the sample, in all 250
+ * files with an area it agreed with the AFInfo2 box within 71 AF image px in centre and size, but those files hold a
+ * single box of one scene. raw, target, target_code and focus_mm are always null: the candidates (raw point +0x30 or
+ * +0x34, target +0x5d) could not be verified against AFInfo2 or a 168-byte record (no sample is stored in both
+ * layouts). The CTMD metadata (crxfast/ctmd.h, CRXFAST_R5M2_AF_SAMPLING_RATE) reads AFSamplingRate from the newest
+ * 112-byte record (+0x1a): it matched the stamp cadence within 10 % in 3185 of the 3442 files and read 60 over 30 Hz
+ * stamps in 167 (168-byte layout: 24148 of 24384 matched).
  * Area and raw are independent: each can be null while the other is set. A record with both null is never listed.
  * The 168-byte validity test checks bytes 0, 1, 0x57 and 0x78. The R3-family marker must be 0x05 on R3, 0x0d on
  * R6 II, R8 and R50; an out-of-range area makes the record ambiguous and it is skipped, including its raw point.

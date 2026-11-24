@@ -501,12 +501,14 @@ enum {
     AF_LAYOUT_128_R3 = 2,
     AF_LAYOUT_128_R56 = 3,
     AF_LAYOUT_64 = 4,
-    AF_LAYOUT_R7 = 5
+    AF_LAYOUT_R7 = 5,
+    AF_LAYOUT_112 = 6 /* the second R5 Mark II layout: never a body's layout, only what af_ring_decode found */
 };
 const size_t AF_CAMINFO_SIZE = 4608; /* the CameraInfo block of every supported body */
 struct AfBody {
     int layout;
     uint8_t marker; /* R3-family (or R7) record marker verified for this body, otherwise 0 */
+    bool ring112;   /* the body may write the 112-byte ring instead (R5 Mark II only) */
 };
 /* The body behind a CMT1 Model text (whole-word suffix such as "EOS R5m2"); false for any body not in the table. */
 bool af_body_of_model(const std::string &model, AfBody *b);
@@ -528,9 +530,14 @@ struct AfCrop {
 };
 /* Decodes the ring of the CameraInfo block ci[0, n) of a body of the given layout, newest first. 0 with at least one
  * record in out, CRXFAST_META_NA when the block holds no usable record, CRXFAST_META_MALFORMED when the block does not
- * fit the layout (size, header). *why is a static reason text for the two. */
+ * fit the layout (size, header). *why is a static reason text for the two. *decoded (may be NULL) receives the layout
+ * that was decoded: `layout`, or AF_LAYOUT_112 for a 168-layout body whose block holds the 112-byte ring and that
+ * may write it (ring112, AfBody::ring112). */
 int af_ring_decode(int layout, uint8_t marker, const uint8_t *ci, size_t n, std::vector<AfRecord> &out,
-                   const char **why);
+                   const char **why, int *decoded = nullptr, bool ring112 = false);
+/* True when the CameraInfo block ci[0, n) of a 168-layout body holds the 112-byte ring instead (no record passes the
+ * 168-byte test, at least two 112-byte records). The CTMD metadata reads AFSamplingRate from it then. */
+bool af_ring_is_112(const uint8_t *ci, size_t n);
 /* The JSON text of the contract in crxfast/afring.h. */
 std::string af_history_json(int width, int height, const char *source, int layout, const AfCrop &crop,
                             const std::vector<AfRecord> &recs);

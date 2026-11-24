@@ -43,6 +43,10 @@ extern "C" {
 #define CRXFAST_R5M2_BURST_SHOT_NUMBER 0x040u
 #define CRXFAST_R5M2_IMAGE_STABILIZATION_MODE 0x080u
 #define CRXFAST_R5M2_AF_TRACKING 0x100u /* all af_* fields; absent when the newest AF record is not a tracking one */
+/* af_sampling_rate alone: set with CRXFAST_R5M2_AF_TRACKING, and also for a block that holds the 112-byte AF ring
+ * (crxfast/afring.h, layout "112"), whose newest record carries the rate at the same offset (+0x1a) but none of the
+ * other af_* fields is decoded */
+#define CRXFAST_R5M2_AF_SAMPLING_RATE 0x200u
 
 /* Fields of the CameraInfo block as raw numbers (the enumerations are for the caller to name). A field whose
  * valid bit is clear is zero. Offsets are CameraInfo offsets; multi-byte values use the byte order of the TIFF IFD
