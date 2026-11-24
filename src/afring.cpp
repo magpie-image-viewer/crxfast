@@ -6,7 +6,7 @@
  * with it (the R7 record size, 64 or 128 bytes, is then read from the bytes; see af_ring_decode_r7). The layouts were
  * worked out by the ExifTool fork research of the Magpie project (offsets and validity rules as facts); the code here
  * is written from those facts alone. The R7 layout is unvalidated reverse engineering of the Magpie project (44 sample
- * files, timing only; see af_ring_decode_r7).
+ * files; see af_ring_decode_r7).
  *
  * Distributed under the GNU Lesser General Public License version 2.1 only (see LICENSE and NOTICE.md).
  */
@@ -61,12 +61,19 @@ const BodyRow BODIES[] = {
 /* The R7 ring (layout "r7"; unvalidated reverse engineering on 44 sample files). Header bb cc at 0x00 and bb bb at
  * 0x22; records from 0x24 to 0x824, where aa bb follows (2048 bytes). A record has the marker 0x07 at +0, a type byte
  * at +1 (0 or 2 seen), two u16 frame counters at +2 and +4, the u32 microsecond stamp at +8 and a candidate
- * sampling-rate byte at +0x11; newest first. No area, raw centre or target field has been identified, so every record
- * carries its age alone. The stride is 128 bytes (16 records) in most files and 64 bytes (32 records) in some Manual
- * Focus and One-Shot files. It is chosen per file, deterministically, from the odd half slots 0x24 + 64 + 128 k (k = 0
- * to 15): 64 when every one of them starts with the marker and the type byte of the first record, 128 when none does; a
- * mix is ambiguous and the ring is refused (CRXFAST_META_NA). The counters and the rate byte are not read. The walk
- * ends at the first record whose marker or type differs from the first record's, or at an adjacent step over 1 s. */
+ * sampling-rate byte at +0x11; newest first. The stride is 128 bytes (16 records) in most files and 64 bytes (32
+ * records) in some Manual Focus and One-Shot files. It is chosen per file, deterministically, from the odd half slots
+ * 0x24 + 64 + 128 k (k = 0 to 15): 64 when every one of them starts with the marker and the type byte of the first
+ * record, 128 when none does; a mix is ambiguous and the ring is refused (CRXFAST_META_NA). The walk ends at the first
+ * record whose marker or type differs from the first record's, or at an adjacent step over 1 s between listed records.
+ * Positions, as in the R3 family and the R10: a 128-byte record has the area at +0x4e (u16 cx, cy, w, h, AF image px;
+ * w or h 0 = no box; a value >= 8192 makes the record ambiguous and it is skipped, raw point included) and the raw
+ * point at +0x70/+0x72 (s16, relative to the AF image centre, meaning unverified); a 64-byte record has the raw point
+ * at +0x30/+0x32 with the R10 rule (|x| or |y| over 4000 is junk and the record is skipped). No target field has
+ * been identified. Not read: the counters, the rate byte, the focus distance at +0x3e of a 128-byte record (u16 mm,
+ * 0x3ff6 infinity, 0 none; no place for it in the history), and the undecoded candidates (+0x10 = 9 on an extra
+ * record at capture in AI Servo, which repeats the stamp of the next record and is listed like any other; +0x5c and
+ * +0x12 as a detection flag). */
 int af_ring_decode_r7(uint8_t marker, const uint8_t *ci, std::vector<AfRecord> &out, const char **why)
 {
     const size_t start = 0x24, end = 0x824;
@@ -89,23 +96,46 @@ int af_ring_decode_r7(uint8_t marker, const uint8_t *ci, std::vector<AfRecord> &
         return CRXFAST_META_NA;
     }
     const size_t rsz = odd ? 64 : 128, count = (end - start) / rsz;
+    bool have = false;
     uint32_t t_prev = 0;
     uint64_t age_us = 0;
     for (size_t i = 0; i < count; i++) {
         const uint8_t *r = ci + start + i * rsz;
         if (r[0] != marker || r[1] != type) break;
         uint32_t t = le32(r + 8);
-        uint32_t step = i ? (uint32_t)(t_prev - t) : 0;
+        uint32_t step = have ? (uint32_t)(t_prev - t) : 0;
         if (step > TIME_STEP_MAX) break;
-        t_prev = t;
-        age_us += step;
         AfRecord rec;
         memset(&rec, 0, sizeof rec);
         rec.target_code = -1;
+        if (rsz == 128) {
+            uint32_t a[4];
+            for (int k = 0; k < 4; k++) a[k] = le16(r + 0x4e + 2 * k);
+            if (a[0] >= AREA_LIMIT || a[1] >= AREA_LIMIT || a[2] >= AREA_LIMIT || a[3] >= AREA_LIMIT) continue;
+            rec.has_area = a[2] && a[3];
+            if (rec.has_area)
+                for (int k = 0; k < 4; k++) rec.area[k] = (uint16_t)a[k];
+            rec.has_raw = true;
+            rec.raw[0] = les16(r + 0x70);
+            rec.raw[1] = les16(r + 0x72);
+        } else {
+            int x = les16(r + 0x30), y = les16(r + 0x32);
+            if (x > RAW_LIMIT_64 || x < -RAW_LIMIT_64 || y > RAW_LIMIT_64 || y < -RAW_LIMIT_64) continue;
+            rec.has_raw = true;
+            rec.raw[0] = (int16_t)x;
+            rec.raw[1] = (int16_t)y;
+        }
+        have = true;
+        t_prev = t;
+        age_us += step;
         rec.age_us = age_us;
         out.push_back(rec);
     }
-    return 0; /* the first record always qualifies */
+    if (out.empty()) {
+        *why = "no valid AF ring record";
+        return CRXFAST_META_NA;
+    }
+    return 0;
 }
 
 } // namespace

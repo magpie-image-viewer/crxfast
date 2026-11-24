@@ -16,7 +16,7 @@ extern "C" {
 /* ---- AF tracking history (the ring of the CameraInfo block) as JSON text
  *
  * Some Canon CameraInfo blocks (4608 bytes) contain a ring with capacity for 12, 16 or 32 AF tracking samples: areas
- * and/or raw centre points, or (R7) the sample times alone. This call decodes available rings for drawing on the
+ * and/or raw centre points. This call decodes available rings for drawing on the
  * picture; a file may have no usable ring, and sample spacing and total duration can vary. It is on demand and
  * optional: crxfast_open() and the metadata calls do not touch it, and a build or an older library without the export
  * is simply asked by name (the symbol is absent).
@@ -59,7 +59,8 @@ extern "C" {
  *    EOS R3, EOS R6m2, EOS R8, EOS R50                  16 records of 128 bytes: area, raw point, target
  *    EOS R10                                            32 records of 64 bytes: raw point only
  *    EOS R5, EOS R6                                     16 records of 128 bytes: area only
- *    EOS R7                                             16 records of 128 bytes or 32 of 64: age only (UNVALIDATED)
+ *    EOS R7                                             16 records of 128 bytes: area, raw point (UNVALIDATED);
+ *                                                       or 32 of 64 bytes: raw point only (UNVALIDATED)
  * EOS R5 Mark II and EOS R6 Mark II are accepted aliases for EOS R5m2 and EOS R6m2, respectively.
  * Any other body (RP, R, R7 Mark II, R100, R6 V, R50 V, ...) is CRXFAST_META_NA, however much its block looks like
  * one of these.
@@ -97,20 +98,21 @@ extern "C" {
  *            of half a counter cycle or more is ambiguous with forward time, so it ends the list. The result assumes
  *            each accepted adjacent step is shorter than half a counter cycle; complete unseen wraps cannot be detected.
  *   AREA     {"cx":int,"cy":int,"w":int,"h":int}: the tracked box, centre and size in AF image pixels. null when the
- *            record has no box: w or h is 0, or a value is >= 8192 (not an area), or the layout has none (R10, R7).
+ *            record has no box: w or h is 0, or a value is >= 8192 (not an area), or the layout has none (R10, the
+ *            64-byte R7 records).
  *            For layout "64", null means the area field is unsupported; it does not indicate subject absence.
  *            No box is ever made up for zeros. A box may extend beyond the image.
  *   RAW      {"x":int,"y":int}: the raw centre (meaning unverified), SIGNED and relative to the AF image centre:
  *            the point on the AF image is (W/2 + x, H/2 + y). No IBIS correction is applied. null when the layout has
- *            none (R5, R6, R7). Raw values can be present even when area is null.
- *            For the 64-byte layout (R10) a record with |x| or |y| above 4000 is junk and is dropped.
+ *            none (R5, R6). Raw values can be present even when area is null.
+ *            For the 64-byte layout (R10) and the 64-byte R7 records a record with |x| or |y| above 4000 is junk
+ *            and is dropped.
  *   T        "None", "Head", "Body", "Face" or "Eye", the tracking target code (1 to 5) of the record; null when the
  *            layout has none (R10, R5, R6, R7) or the code is 0 (n/a) or not understood (e.g. 16 on some R6 Mark II
  *            and R50 records). It is given independently of area: a record can have T "None" with an area.
  *   target_code  the original target field (low nibble for 168-byte records, full byte for R3 family); null when
  *            the layout has no target field. Unknown and zero codes are preserved.
- * Area and raw are independent: each can be null while the other is set. A record with both null is never listed,
- * except in layout "r7", where every record has area, raw, target and target_code null and gives its age alone.
+ * Area and raw are independent: each can be null while the other is set. A record with both null is never listed.
  * The 168-byte validity test checks bytes 0, 1, 0x57 and 0x78. The R3-family marker must be 0x05 on R3, 0x0d on
  * R6 II, R8 and R50; an out-of-range area makes the record ambiguous and it is skipped, including its raw point.
  * A zero width or height alone does not invalidate its raw point. R3-family zero-area raw points are retained here,
@@ -123,14 +125,19 @@ extern "C" {
  * reference yet). Block: header bb cc at 0x00 and bb bb at 0x22, records from 0x24 up to 0x824, where aa bb follows;
  * any of the three missing is CRXFAST_META_MALFORMED. Record: marker 0x07 at +0, a type byte at +1, two u16 frame
  * counters at +2 and +4 (not read), the u32 microsecond stamp at +8 and a candidate sampling-rate byte at +0x11 (not
- * read). No area, raw centre or target field has been identified. The stride is chosen per file: 64 bytes (32
- * records; seen in some Manual Focus and One-Shot files) when every odd half slot 0x24 + 64 + 128 k (k = 0 to 15)
- * starts with 0x07 and the type byte of the first record, 128 bytes (16 records) when none does; a mix is ambiguous
- * and the call returns CRXFAST_META_NA. A first record without the marker is CRXFAST_META_NA. The ring ends at the
+ * read). The stride is chosen per file: 64 bytes (32 records; seen in some Manual Focus and One-Shot files) when
+ * every odd half slot 0x24 + 64 + 128 k (k = 0 to 15) starts with 0x07 and the type byte of the first record, 128
+ * bytes (16 records) when none does; a mix is ambiguous and the call returns CRXFAST_META_NA. A first record without the marker is CRXFAST_META_NA. The ring ends at the
  * first record whose marker or type byte differs from the first record's, or at an adjacent step over 1 s, as for the
- * other 128- and 64-byte layouts. Partly filled R7 rings were not in the sample set; a partly filled 64-byte ring is
- * refused as ambiguous. All 44 sample files had the ring in the CTMD track; the CMT3 fallback for the R7 is
- * implemented as for the other bodies but not seen on a real file.
+ * other 128- and 64-byte layouts. Positions follow the R3 family (128-byte records) and the R10 (64-byte records): a
+ * 128-byte record has the area at +0x4e (u16 cx, cy, w, h; a value >= 8192 skips the record, raw point included; w
+ * or h 0 is no box) and the raw point at +0x70/+0x72 (s16); a 64-byte record has the raw point at +0x30/+0x32 (s16,
+ * |x| or |y| over 4000 skips the record) and no area. No target field has been identified: target and target_code
+ * are always null. On the 44 sample files the newest area agreed with the AFInfo2 box within 70 AF image pixels
+ * (centre and size) in 22 of 26 AF files; the meaning of the raw point is unverified (64-byte raw: n = 2). The focus
+ * distance at +0x3e (u16 mm) is not output. A ring without a usable record is CRXFAST_META_NA. Partly filled R7 rings
+ * were not in the sample set; a partly filled 64-byte ring is refused as ambiguous. All 44 sample files had the ring
+ * in the CTMD track; the CMT3 fallback for the R7 is implemented as for the other bodies but not seen on a real file.
  */
 #define CRXFAST_AF_HISTORY_MAX_RECORDS 32
 

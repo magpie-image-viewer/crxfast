@@ -493,7 +493,8 @@ int camera_info_ex(crx_fd fd, std::vector<uint8_t> &ci, bool *be, const char **w
 /* ---- AF tracking ring (afring.cpp) */
 /* The ring layouts, by body. 168: R1, R5 Mark II, R6 Mark III, R8 Mark II (12 records of 168 bytes); 128 R3 style: R3,
  * R6 Mark II, R8, R50 (16 x 128, area and raw centre); 128 R5/R6: R5, R6 (16 x 128, area only); 64: R10 (32 x 64, raw
- * centre only); R7: R7 (16 x 128 or 32 x 64 by a per-file stride, timing only; unvalidated). */
+ * centre only); R7: R7 (16 x 128 or 32 x 64 by a per-file stride; area and raw centre, or raw centre only;
+ * unvalidated). */
 enum {
     AF_LAYOUT_NONE = 0,
     AF_LAYOUT_168 = 1,
