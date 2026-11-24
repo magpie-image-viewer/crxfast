@@ -89,7 +89,8 @@ extern "C" {
  *            Orientation is NOT applied. For an uncropped unrotated picture corresponding to the AF image, scale x
  *            and width by picture width / W, and y and height by picture height / H, then apply the picture's EXIF
  *            Orientation transformation to the geometry. Mapping to cropped or small-RAW pictures is unverified.
- *   R        {"age_ms":A,"area":AREA|null,"raw":RAW|null,"target":T|null,"target_code":int|null}, newest first.
+ *   R        {"age_ms":A,"area":AREA|null,"raw":RAW|null,"target":T|null,"target_code":int|null,"focus_mm":F|null},
+ *            newest first.
  *   age_ms   number with exactly three decimals, >= 0: time before the newest listed usable record (the first record
  *            is 0.000), from the 32-bit microsecond stamps of the records. Records are not de-duplicated: several
  *            records can have the same age, and all are kept.
@@ -112,6 +113,14 @@ extern "C" {
  *            and R50 records). It is given independently of area: a record can have T "None" with an area.
  *   target_code  the original target field (low nibble for 168-byte records, full byte for R3 family); null when
  *            the layout has no target field. Unknown and zero codes are preserved.
+ *   F        the AF focus distance step of the record: an integer in mm (the lower edge of a step of the lens's distance
+ *            table, as the FocusDistanceLower of the lens data), or the string "inf" for infinity. null when the
+ *            record has no distance yet (stored 0) or the layout has no verified field. Layout "168": u16 at +0x58,
+ *            "inf" for 65500 to 65535 (65526 seen); equal to the FocusDistanceLower of the file in 1202 of 1494
+ *            sampled R5 Mark II files, a neighbouring step in most of the others (the lens data is read at another
+ *            moment). Layout "r7": u16 at +0x3e of a 128-byte record, "inf" for 0x3ff6 (unvalidated; the same as
+ *            FocusDistanceLower in 27 of 28 R7 samples); null for 64-byte R7 records. Always null for the layouts
+ *            "128r3", "128r56" and "64". The key was added after the first ABI-2 builds: an older build omits it.
  * Area and raw are independent: each can be null while the other is set. A record with both null is never listed.
  * The 168-byte validity test checks bytes 0, 1, 0x57 and 0x78. The R3-family marker must be 0x05 on R3, 0x0d on
  * R6 II, R8 and R50; an out-of-range area makes the record ambiguous and it is skipped, including its raw point.
@@ -135,8 +144,8 @@ extern "C" {
  * |x| or |y| over 4000 skips the record) and no area. No target field has been identified: target and target_code
  * are always null. On the 44 sample files the newest area agreed with the AFInfo2 box within 70 AF image pixels
  * (centre and size) in 22 of 26 AF files; the meaning of the raw point is unverified (64-byte raw: n = 2). The focus
- * distance at +0x3e (u16 mm) is not output. A ring without a usable record is CRXFAST_META_NA. Partly filled R7 rings
- * were not in the sample set; a partly filled 64-byte ring is refused as ambiguous. All 44 sample files had the ring
+ * distance at +0x3e (u16 mm) is output as focus_mm (see F). A ring without a usable record is CRXFAST_META_NA.
+ * Partly filled R7 rings were not in the sample set; a partly filled 64-byte ring is refused as ambiguous. All 44 sample files had the ring
  * in the CTMD track; the CMT3 fallback for the R7 is implemented as for the other bodies but not seen on a real file.
  */
 #define CRXFAST_AF_HISTORY_MAX_RECORDS 32

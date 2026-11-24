@@ -517,7 +517,9 @@ struct AfRecord {
     int16_t raw[2];   /* x, y, relative to the AF image centre */
     const char *target; /* "None", "Head", "Body", "Face", "Eye" or NULL */
     int target_code; /* raw code, or -1 when the layout has no target field */
+    int focus;       /* AF focus distance step: mm (> 0), AF_FOCUS_INF for infinity, 0 for none or no field */
 };
+const int AF_FOCUS_INF = -1; /* AfRecord::focus of an infinity step */
 struct AfCrop {
     bool has_margins;
     uint16_t margins[4]; /* left, right, top, bottom */

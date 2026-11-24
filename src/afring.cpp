@@ -33,6 +33,11 @@ const char *const TARGET_NAME[6] = {nullptr, "None", "Head", "Body", "Face", "Ey
 /* A target code 1 to 5 as its name; 0 (n/a) and anything else is NULL. */
 const char *target_of(unsigned code) { return code >= 1 && code <= 5 ? TARGET_NAME[code] : nullptr; }
 
+/* A u16 AF focus distance step (mm) as AfRecord::focus: 0 stays 0 (no distance yet), a value from `inf_lo` to
+ * `inf_hi` (the infinity codes of the layout) is AF_FOCUS_INF. */
+int focus_of(uint32_t v, uint32_t inf_lo, uint32_t inf_hi)
+{ return v >= inf_lo && v <= inf_hi ? AF_FOCUS_INF : (int)v; }
+
 /* The model ends in `tail` as a whole word. */
 bool ends_word(const std::string &m, const char *tail)
 {
@@ -69,9 +74,9 @@ const BodyRow BODIES[] = {
  * Positions, as in the R3 family and the R10: a 128-byte record has the area at +0x4e (u16 cx, cy, w, h, AF image px;
  * w or h 0 = no box; a value >= 8192 makes the record ambiguous and it is skipped, raw point included) and the raw
  * point at +0x70/+0x72 (s16, relative to the AF image centre, meaning unverified); a 64-byte record has the raw point
- * at +0x30/+0x32 with the R10 rule (|x| or |y| over 4000 is junk and the record is skipped). No target field has
- * been identified. Not read: the counters, the rate byte, the focus distance at +0x3e of a 128-byte record (u16 mm,
- * 0x3ff6 infinity, 0 none; no place for it in the history), and the undecoded candidates (+0x10 = 9 on an extra
+ * at +0x30/+0x32 with the R10 rule (|x| or |y| over 4000 is junk and the record is skipped). The focus distance step
+ * of a 128-byte record is at +0x3e (u16 mm, 0x3ff6 infinity, 0 none). No target field has been identified. Not read:
+ * the counters, the rate byte, and the undecoded candidates (+0x10 = 9 on an extra
  * record at capture in AI Servo, which repeats the stamp of the next record and is listed like any other; +0x5c and
  * +0x12 as a detection flag). */
 int af_ring_decode_r7(uint8_t marker, const uint8_t *ci, std::vector<AfRecord> &out, const char **why)
@@ -118,6 +123,7 @@ int af_ring_decode_r7(uint8_t marker, const uint8_t *ci, std::vector<AfRecord> &
             rec.has_raw = true;
             rec.raw[0] = les16(r + 0x70);
             rec.raw[1] = les16(r + 0x72);
+            rec.focus = focus_of(le16(r + 0x3e), 0x3ff6, 0x3ff6);
         } else {
             int x = les16(r + 0x30), y = les16(r + 0x32);
             if (x > RAW_LIMIT_64 || x < -RAW_LIMIT_64 || y > RAW_LIMIT_64 || y < -RAW_LIMIT_64) continue;
@@ -221,6 +227,7 @@ int af_ring_decode(int layout, uint8_t marker, const uint8_t *ci, size_t n, std:
             rec.raw[1] = les16(r + 0x72);
             rec.target_code = r[0x8f] & 0x0f;
             rec.target = target_of(rec.target_code);
+            rec.focus = focus_of(le16(r + 0x58), 65500, 0xffff);
             break;
         }
         case AF_LAYOUT_128_R3: {
@@ -312,6 +319,8 @@ std::string af_history_json(int width, int height, const char *source, int layou
         s += r.target ? std::string("\"") + r.target + "\"" : "null";
         s += ",\"target_code\":";
         s += r.target_code >= 0 ? std::to_string(r.target_code) : "null";
+        s += ",\"focus_mm\":";
+        s += r.focus > 0 ? std::to_string(r.focus) : r.focus == AF_FOCUS_INF ? "\"inf\"" : "null";
         s += "}";
     }
     return s + "]}";

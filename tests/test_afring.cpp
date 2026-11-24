@@ -62,7 +62,10 @@ static Bytes ring(int layout, int x = -123)
         le16(b, raw, (uint16_t)x);
         le16(b, raw + 2, 234);
     }
-    if (layout == AF_LAYOUT_168) b[r + 0x8f] = 0xa5;
+    if (layout == AF_LAYOUT_168) {
+        b[r + 0x8f] = 0xa5;
+        le16(b, r + 0x58, 1380);
+    }
     if (layout == AF_LAYOUT_128_R3) b[r + 0x42] = 16;
     return b;
 }
@@ -86,6 +89,7 @@ static void test_layouts()
         if (r[0].has_area) assert(r[0].area[0] == 3000 && r[0].area[1] == 2000);
         if (r[0].has_raw) assert(r[0].raw[0] == -123 && r[0].raw[1] == 234);
         if (layout == AF_LAYOUT_168) assert(r[0].target_code == 5 && std::string(r[0].target) == "Eye");
+        assert(r[0].focus == (layout == AF_LAYOUT_168 ? 1380 : 0));
         if (layout == AF_LAYOUT_128_R3) assert(r[0].target_code == 16 && !r[0].target);
         if (layout >= AF_LAYOUT_128_R56) assert(r[0].target_code == -1 && !r[0].target);
         std::string j = af_history_json(6000, 4000, "ctmd", layout, AfCrop{}, r);
@@ -95,6 +99,7 @@ static void test_layouts()
         assert(j.find("\"crop\":{\"margins\":null,\"aspect_code\":null,\"cropped_width\":null,"
                       "\"cropped_height\":null,\"cropped_left\":null,\"cropped_top\":null}") != std::string::npos);
         assert(j.find("\"target_code\":") != std::string::npos);
+        assert(j.find(layout == AF_LAYOUT_168 ? "\"focus_mm\":1380}" : "\"focus_mm\":null}") != std::string::npos);
     }
     Bytes b = ring(AF_LAYOUT_168);
     le16(b, 2 + 0x94 + 4, 0);
@@ -108,6 +113,17 @@ static void test_layouts()
     b[2 + 0x8f] = 0;
     r = decode(AF_LAYOUT_168, b);
     assert(!r[0].target && r[0].target_code == 0);
+    for (uint32_t v : {65526u, 65500u, 65535u}) {
+        le16(b, 2 + 0x58, (uint16_t)v);
+        r = decode(AF_LAYOUT_168, b);
+        assert(r[0].focus == AF_FOCUS_INF);
+        assert(af_history_json(6000, 4000, "ctmd", AF_LAYOUT_168, AfCrop{}, r).find("\"focus_mm\":\"inf\"}") !=
+               std::string::npos);
+    }
+    le16(b, 2 + 0x58, 65499);
+    assert(decode(AF_LAYOUT_168, b)[0].focus == 65499);
+    le16(b, 2 + 0x58, 0);
+    assert(decode(AF_LAYOUT_168, b)[0].focus == 0);
     b[2 + 0x57] = 1;
     decode(AF_LAYOUT_168, b, CRXFAST_META_NA);
     b[2 + 0x57] = 0;
@@ -268,10 +284,24 @@ static void test_r7()
         }
         std::string j = af_history_json(6000, 4000, "ctmd", AF_LAYOUT_R7, AfCrop{}, r);
         assert(j.find("\"layout\":\"r7\"") != std::string::npos);
-        assert(j.find(stride == 128 ? "{\"age_ms\":16.683,\"area\":{\"cx\":3001,\"cy\":2000,\"w\":400,\"h\":200},"
-                                      "\"raw\":{\"x\":-99,\"y\":50},\"target\":null,\"target_code\":null}"
-                                    : "{\"age_ms\":16.683,\"area\":null,\"raw\":{\"x\":-99,\"y\":50},\"target\":null,"
-                                      "\"target_code\":null}") != std::string::npos);
+        assert(j.find(stride == 128
+                          ? "{\"age_ms\":16.683,\"area\":{\"cx\":3001,\"cy\":2000,\"w\":400,\"h\":200},"
+                            "\"raw\":{\"x\":-99,\"y\":50},\"target\":null,\"target_code\":null,\"focus_mm\":2500}"
+                          : "{\"age_ms\":16.683,\"area\":null,\"raw\":{\"x\":-99,\"y\":50},\"target\":null,"
+                            "\"target_code\":null,\"focus_mm\":null}") != std::string::npos);
+        for (size_t k = 0; k < r.size(); ++k) assert(r[k].focus == (stride == 128 ? 2500 : 0));
+    }
+    {
+        /* the R7 focus distance: 0 is none, 0x3ff6 is infinity, every other value is mm */
+        Bytes f = r7ring(128, 0);
+        le16(f, 0x24 + 0x3e, 0x3ff6);
+        le16(f, 0x24 + 128 + 0x3e, 0);
+        le16(f, 0x24 + 256 + 0x3e, 0x3ff7);
+        auto q = decode(AF_LAYOUT_R7, f, 0, 0x07);
+        assert(q[0].focus == AF_FOCUS_INF && q[1].focus == 0 && q[2].focus == 0x3ff7);
+        std::string j = af_history_json(6000, 4000, "ctmd", AF_LAYOUT_R7, AfCrop{}, q);
+        assert(j.find("\"focus_mm\":\"inf\"}") != std::string::npos &&
+               j.find("\"focus_mm\":null}") != std::string::npos);
     }
     /* 128-byte records: w or h 0 is no box but keeps the raw point; a value >= 8192 skips the record, raw included,
      * and the next listed record takes the age from the last listed one */
@@ -641,7 +671,7 @@ static void test_sources()
     j = api(0);
     assert(j.find("\"source\":\"ctmd\",\"layout\":\"r7\"") != std::string::npos);
     assert(j.find("{\"age_ms\":250.245,\"area\":{\"cx\":3015,\"cy\":2000,\"w\":400,\"h\":200},\"raw\":{\"x\":-85,"
-                  "\"y\":50},\"target\":null,\"target_code\":null}]}") != std::string::npos);
+                  "\"y\":50},\"target\":null,\"target_code\":null,\"focus_mm\":2500}]}") != std::string::npos);
     write_fixture(container("Canon EOS R7", &r7cm, r7, NO_TRACK));
     assert(api(0).find("\"source\":\"cmt3\",\"layout\":\"r7\"") != std::string::npos);
     write_fixture(container("Canon EOS R7", &ct, ct, GOOD_TRACK));
